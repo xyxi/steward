@@ -1,0 +1,30 @@
+{
+  "name": "@steward/dsh-bundle-roboscript",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Episode-scoped RoboScript tools for the Steward Ego Harness.",
+  "files": [
+    "cordis.patch.yml",
+    "safety.mjs"
+  ],
+  "exports": {
+    "./safety": "./safety.mjs",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.3 <0.3.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-mcp-client": "0.2.1-rc.3",
+    "@steward/dsh-robot-safety": "link:../../../dsh/packages/dsh-robot-safety"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-llm-replay": "0.2.1-rc.3"
+  }
+}

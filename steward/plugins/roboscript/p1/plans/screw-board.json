@@ -1,0 +1,138 @@
+{
+ "stages": [
+  {
+   "name": "screws-seated",
+   "calls": [
+    {
+     "tool": "skill_call",
+     "args": {
+      "name": "fasten_joint",
+      "params": {
+       "workpiece": {
+        "category": [
+         "screw_board",
+         "plate",
+         "tray"
+        ],
+        "order_by": "largest"
+       },
+       "fastener": {
+        "category": [
+         "toy_screw"
+        ]
+       },
+       "tool": {
+        "category": [
+         "electric_screwdriver"
+        ]
+       },
+       "support": {
+        "category": "table"
+       },
+       "labels": {
+        "workpiece": "screw_board",
+        "part": "toy_screw",
+        "tool": "electric_screwdriver"
+       },
+       "profiles": {
+        "height_m": 0.15,
+        "short_max": 0.12,
+        "part": {
+         "long_max": 0.09,
+         "standing_short_min": 0.038,
+         "standing_tall_min": 0.05,
+         "standing_tall_max": 0.11,
+         "lying_short_min": 0.038,
+         "lying_short_max": 0.05,
+         "lying_tall_min": 0.04,
+         "lying_tall_max": 0.05,
+         "lying_tall_exclusive": true
+        },
+        "tool": {
+         "long_min": 0.11,
+         "long_max": 0.26,
+         "short_max": 0.09,
+         "tall_max": 0.08,
+         "aspect_min": 1.8
+        },
+        "flat_tool": {
+         "long_min": 0.12,
+         "long_max": 0.24,
+         "short_max": 0.095,
+         "tall_max": 0.055,
+         "aspect_min": 1.5
+        },
+        "named_long": {
+         "long_min": 0.14,
+         "long_max": 0.22,
+         "short_max": 0.07,
+         "tall_max": 0.06,
+         "aspect_min": 2.8
+        }
+       },
+       "document": {
+        "kind": "fixture",
+        "id": "flat-workpiece",
+        "revision": "1",
+        "issuer": "operator",
+        "units": "SI",
+        "frame": "workpiece",
+        "payload": {
+         "sites": {
+          "hole_0": [
+           0.07,
+           0.05
+          ],
+          "hole_1": [
+           0.07,
+           -0.05
+          ],
+          "hole_2": [
+           -0.07,
+           0.05
+          ],
+          "hole_3": [
+           -0.07,
+           -0.05
+          ]
+         },
+         "recognition": {
+          "boss_long_min": 0.03,
+          "boss_long_max": 0.085,
+          "boss_short_min": 0.025,
+          "boss_tall_max": 0.026,
+          "assign_m": 0.04,
+          "near_m": 0.25
+         }
+        }
+       },
+       "operation": "seat_and_drive",
+       "drive_style": "axial",
+       "return_tool": true,
+       "near_m": 0.7,
+       "assign": "any",
+       "pair_by": "axis",
+       "order": "farthest_from_park",
+       "attempts": 3,
+       "robot": {
+        "kind": "robot",
+        "id": "working-arm",
+        "revision": "1",
+        "issuer": "operator",
+        "units": "SI",
+        "frame": "base",
+        "payload": {
+         "drive": "axial",
+         "gripper_link_suffix": "",
+         "reach_m": 0.8,
+         "dock_m": 0.9,
+         "settle": false
+        }
+       }
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,8 @@
+{"stages": [{"name": "bowl-on-plate", "calls": [
+  {"tool": "skill_call", "args": {"name": "transfer_object", "params": {
+    "object": {"category": ["bowl"], "order_by": "nearest"},
+    "destination": {"category": ["plate"], "order_by": "nearest"},
+    "fit": "centred",
+    "relation": "centred",
+    "attempts": 2
+  }}}]}]}

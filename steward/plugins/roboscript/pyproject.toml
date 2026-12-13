@@ -1,0 +1,30 @@
+[project]
+name = "steward-roboscript"
+version = "0.0.1"
+description = "Experimental RoboScript actor plugin for Steward: an episode Hub over the Ego HTTP API and the Ego routes it needs"
+readme = "README.md"
+requires-python = ">=3.11"
+# Steward is the host and is not listed here. Install this package into the environment
+# that already holds Steward (see README.md).
+dependencies = [
+  # RoboScript core at the commit this plugin is developed against. No RoboScript source is copied into Steward.
+  "roboscript[mcp] @ git+https://github.com/ArcheOne-AI/RoboScript@fad0496a773ea9fee66addf43e44af5095982b78#subdirectory=packages/core",
+  "anyio>=4.11",
+  "httpx>=0.28",
+  "numpy>=1.26",
+  "pydantic>=2.12",
+  "starlette>=1.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/steward_roboscript"]

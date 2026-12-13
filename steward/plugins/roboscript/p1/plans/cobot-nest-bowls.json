@@ -1,0 +1,14 @@
+{"stages": [{"name": "nested", "calls": [
+  {"tool": "skill_call", "args": {"name": "nest_objects", "params": {
+    "items": {"category": "bowl"},
+    "nest_label": "bowl",
+    "nest_colors": ["red", "green", "blue"],
+    "nest_min_width_m": 0.09,
+    "support": {"category": "table"},
+    "source": {"category": "table"},
+    "order": "width",
+    "require_nested": true,
+    "place_rest": false,
+    "container_label": "drawer",
+    "gap": 0.08
+  }}}]}]}

@@ -1,0 +1,39 @@
+{
+  "schema": "screw-board-layout",
+  "units": "metres",
+  "status": "mirror",
+  "note": "This declaration is the single source for these literals, and skills do not read it at runtime.",
+  "recognition": "BOSS_XY bounds the longer horizontal extent of a candidate. BOSS_TALL is the maximum candidate height.",
+  "data": {
+    "LAYOUT": {
+      "hole_0": [
+        0.07,
+        0.05
+      ],
+      "hole_1": [
+        0.07,
+        -0.05
+      ],
+      "hole_2": [
+        -0.07,
+        0.05
+      ],
+      "hole_3": [
+        -0.07,
+        -0.05
+      ]
+    },
+    "BOSS_XY": [
+      0.03,
+      0.085
+    ],
+    "BOSS_TALL": 0.026
+  },
+  "used_by": {
+    "board_hole_anchors": [
+      "LAYOUT",
+      "BOSS_XY",
+      "BOSS_TALL"
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "schema": "sliding-container-closure",
+  "units": "SI",
+  "status": "fixture",
+  "note": "Closing limits for a sliding container. A plan passes the same envelope by value, with every closure field as a number. shut_m, home_push_m, max_pushes, and overshoot_m are decimal text.",
+  "data": {
+    "DOCUMENT": {
+      "kind": "fixture",
+      "id": "sliding-container",
+      "revision": "1",
+      "issuer": "operator",
+      "units": "SI",
+      "frame": "container",
+      "payload": {
+        "closure": {
+          "panel_home_m": 0.005,
+          "shut_m": "0.015",
+          "home_push_m": "0.06",
+          "stall_m": 0.02,
+          "stalls_home": 2,
+          "max_reseats": 2,
+          "max_pushes": "9",
+          "overshoot_m": "0.08"
+        }
+      }
+    }
+  }
+}

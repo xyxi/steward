@@ -1,0 +1,179 @@
+{
+  "stages": [
+    {
+      "name": "table",
+      "calls": [
+        {
+          "tool": "skill_call",
+          "args": {
+            "name": "arrange_row",
+            "params": {
+              "items": {
+                "category": [
+                  "bowl",
+                  "wine_glass",
+                  "mug",
+                  "cup",
+                  "glass"
+                ]
+              },
+              "support": {
+                "category": "table"
+              },
+              "order": "area",
+              "gap": 0.05
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "sideboard",
+      "calls": [
+        {
+          "tool": "skill_call",
+          "args": {
+            "name": "nest_objects",
+            "params": {
+              "items": {
+                "category": [
+                  "bowl",
+                  "wine_glass",
+                  "mug",
+                  "cup",
+                  "glass"
+                ]
+              },
+              "nest_label": "bowl",
+              "nest_colors": [
+                "red",
+                "green",
+                "blue"
+              ],
+              "nest_min_width_m": 0.09,
+              "fresh_labels": [
+                "wine_glass",
+                "glass"
+              ],
+              "fresh_colors": [
+                "clear",
+                "transparent"
+              ],
+              "place_rest": true,
+              "support": {
+                "category": "sideboard"
+              },
+              "source": {
+                "category": "table"
+              },
+              "container_label": "drawer",
+              "order": "width",
+              "gap": 0.08
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "swap",
+      "calls": [
+        {
+          "tool": "skill_call",
+          "args": {
+            "name": "exchange_contents",
+            "params": {
+              "containers": [
+                {
+                  "category": "sideboard"
+                },
+                {
+                  "category": "cabinet"
+                }
+              ],
+              "staging": [
+                {
+                  "category": "table"
+                },
+                {
+                  "category": "sideboard"
+                },
+                {
+                  "category": "cabinet"
+                }
+              ],
+              "operation": "swap",
+              "container_label": "drawer",
+              "excluded_labels": [
+                "drawer",
+                "table",
+                "sideboard",
+                "cabinet",
+                "counter",
+                "wall",
+                "floor",
+                "door",
+                "handle",
+                "unknown",
+                "bowl",
+                "wine_glass",
+                "mug",
+                "cup",
+                "glass",
+                "plate",
+                "chair"
+              ],
+              "content_excluded_labels": [
+                "drawer",
+                "table",
+                "sideboard",
+                "cabinet",
+                "counter",
+                "wall",
+                "floor",
+                "door",
+                "handle",
+                "chair",
+                "unknown"
+              ],
+              "support_labels": [
+                "sideboard",
+                "cabinet",
+                "counter",
+                "table",
+                "dresser",
+                "desk",
+                "nightstand",
+                "wardrobe"
+              ],
+              "release_labels": [
+                "table",
+                "cabinet",
+                "sideboard"
+              ],
+              "document": {
+                "kind": "fixture",
+                "id": "sliding-container",
+                "revision": "1",
+                "issuer": "operator",
+                "units": "SI",
+                "frame": "container",
+                "payload": {
+                  "closure": {
+                    "panel_home_m": 0.005,
+                    "shut_m": 0.015,
+                    "home_push_m": 0.06,
+                    "stall_m": 0.02,
+                    "stalls_home": 2,
+                    "max_reseats": 2,
+                    "max_pushes": 9,
+                    "overshoot_m": 0.08
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

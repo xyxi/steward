@@ -1,0 +1,33 @@
+# Apply to a dedicated copy of the restricted Ego profile. Its sole embodied
+# tool provider is the episode-scoped Hub. The operator supplies the bearer.
+- id: tools
+  config:
+    mode: native
+- id: steward-tool-ego
+  disabled: true
+- id: steward-tool-ego-capabilities
+  disabled: true
+- id: steward-ego-reflection
+  disabled: true
+- id: steward-ego-runtime
+  disabled: !!js '!process.env.ROBOSCRIPT_OPERATOR_URL'
+  config:
+    endpoint: !!js process.env.ROBOSCRIPT_OPERATOR_URL
+- id: steward-robot-safety
+  disabled: !!js '!process.env.ROBOSCRIPT_OPERATOR_URL'
+- insert:
+    - id: roboscript-receipt-safety
+      name: '@steward/dsh-bundle-roboscript/safety'
+      disabled: !!js '!process.env.ROBOSCRIPT_OPERATOR_URL'
+      config:
+        maxRisk: 0.35
+    - id: roboscript-episode
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: rs
+        transport: streamable-http
+        url: !!js process.env.ROBOSCRIPT_EPISODE_URL
+        headers:
+          Authorization: !!js "'Bearer ' + process.env.ROBOSCRIPT_EPISODE_TOKEN"
+        toolCallTimeoutMs: 320000
+        failOnStartupError: true

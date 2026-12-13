@@ -1,0 +1,1606 @@
+"""Arrange selected pieces in one row on a selected support."""
+import json
+import math
+
+from steward_roboscript.skills.api import SkillError
+
+NAME = "arrange_row"
+LAYER = "recipe"
+DESCRIPTION = (
+    "One call carries every selected piece from where it stands on the support into one row on that "
+    "same support, ordered by base area from small to large, and checks that row with a fresh look. "
+    "No prior locate call is needed. Pass order given only when the job lists the pieces in order. "
+    "Replace the sample categories with the categories the job names. "
+    "Whole row: {\"items\":{\"category\":[\"vessel\",\"beaker\"],\"on\":{\"category\":\"bench\"}},"
+    "\"support\":{\"category\":\"bench\"},\"order\":\"area\"}. "
+    "One piece: {\"items\":{\"id\":\"e:4\"},\"support\":{\"id\":\"e:9\"},\"order\":\"given\"}."
+)
+PARAMS = {
+    "items": (
+        "Required. Selector, list of selectors, category string, or list of id strings for the pieces "
+        "this call carries from where they stand on the support. Categories come from the job. "
+        "A list of categories is one selection."
+    ),
+    "support": (
+        "Required. Selector or category string for the support the pieces already stand on and the row "
+        "is set on. Comes from the job."
+    ),
+    "order": (
+        "area: base area, the product of the two horizontal extents, small to large. "
+        "given: the caller's list. Defaults to area. area is base area, not opening width. Comes from the job."
+    ),
+    "labels": (
+        "Rarely needed. Category names used when items are id strings, so each track can be named. Comes from the job."
+    ),
+    "expect": (
+        "Rarely needed. Non-negative integer. Extra views continue until this many pieces are seen. "
+        "Fewer measured pieces is a partial result and remaining names each missing category. "
+        "Defaults to 0, which stops after the first two views."
+    ),
+    "gap": "Rarely needed. Metres between neighbours. Defaults to 0.05.",
+}
+
+
+def _document_payload(value, path, depth=0):
+    if depth > 32:
+        raise SkillError(f"{path}: document payload nesting exceeds 32 levels")
+    if value is None or isinstance(value, (str, bool)) or _finite_number(value):
+        return value
+    if isinstance(value, list):
+        return [_document_payload(item, f"{path}[{i}]", depth + 1) for i, item in enumerate(value)]
+    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        return {key: _document_payload(item, f"{path}.{key}", depth + 1) for key, item in value.items()}
+    raise SkillError(f"{path}: expected a JSON value with finite numbers and string object keys")
+
+def _document_identity(value, path):
+    _parameter_choice(value["kind"], f"{path}.kind", ("fixture", "manual", "robot", "job"))
+    for key in ("id", "revision"):
+        _parameter_text(value[key], f"{path}.{key}")
+    return value["kind"], value["id"], value["revision"]
+
+def validate_document(value, path="document"):
+    """Check the declared-document envelope and copy its JSON payload."""
+    value = parameter_fields(value, path, required=("kind", "id", "revision", "issuer", "units", "frame", "payload"))
+    _document_identity(value, path)
+    _parameter_choice(value["units"], f"{path}.units", ("SI",))
+    for key in ("issuer", "frame"):
+        _parameter_text(value[key], f"{path}.{key}")
+    if not isinstance(value["payload"], dict):
+        raise SkillError(f"{path}.payload: expected an object")
+    value["payload"] = _document_payload(value["payload"], f"{path}.payload")
+    return value
+
+def resolve_document(value, documents=(), *, kind=None, path="document"):
+    """Resolve an inline envelope or an exact reference in the supplied documents."""
+    value = parameter_fields(
+        value, path, optional=("kind", "id", "revision", "issuer", "units", "frame", "payload", "ref"),
+    )
+    if "ref" in value:
+        value = parameter_fields(value, path, required=("ref",))
+        ref_path = f"{path}.ref"
+        ref = parameter_fields(value["ref"], ref_path, required=("kind", "id", "revision"))
+        identity = _document_identity(ref, ref_path)
+        if not isinstance(documents, (list, tuple)):
+            raise SkillError("documents: expected a list of declared document envelopes")
+        matches = []
+        for i, candidate in enumerate(documents):
+            candidate_path = f"documents[{i}]"
+            envelope = validate_document(candidate, candidate_path)
+            if _document_identity(envelope, candidate_path) == identity:
+                matches.append(envelope)
+        if len(matches) != 1:
+            raise SkillError(f"{ref_path}: expected one supplied document for {identity!r}, found {len(matches)}")
+        envelope = matches[0]
+    else:
+        envelope = validate_document(value, path)
+    if kind is not None and envelope["kind"] != kind:
+        raise SkillError(f"{path}.kind: expected {kind!r}, got {envelope['kind']!r}")
+    return envelope
+
+def validate_pose(value, path="pose"):
+    """Validate a placement mode, including its named coordinate frame."""
+    value = parameter_fields(
+        value, path, required=("mode", "frame"), optional=("support", "of", "xy", "offset", "yaw_rad"),
+    )
+    mode = _parameter_choice(value["mode"], f"{path}.mode", ("free", "centre", "offset", "xy", "relative"))
+    frame, required = {
+        "free": ("map", ()),
+        "centre": ("support", ("support",)),
+        "offset": ("support", ("support", "offset")),
+        "xy": ("map", ("xy",)),
+        "relative": ("object", ("of", "offset")),
+    }[mode]
+    value = parameter_fields(value, path, required=("mode", "frame", *required), optional=("yaw_rad",))
+    _parameter_choice(value["frame"], f"{path}.frame", (frame,))
+    for key in ("support", "of"):
+        if key in value:
+            value[key] = validate_selector(value[key], f"{path}.{key}")
+    for key in ("xy", "offset"):
+        if key in value:
+            value[key] = _parameter_xy(value[key], f"{path}.{key}")
+    if "yaw_rad" in value:
+        value["yaw_rad"] = _parameter_number(value["yaw_rad"], f"{path}.yaw_rad")
+    return value
+
+def resolve_placement(summary, value):
+    """Resolve a planar placement in the estimated map, leaving physical checks to the caller."""
+    pose = validate_pose(value)
+    held = (summary.get("self") or {}).get("holding", "unknown")
+    key = "support" if "support" in pose else "of"
+    out = {"frame": "map", "xy": pose.get("xy"), "yaw_rad": pose.get("yaw_rad"), "reference_id": None}
+    candidates = []
+    facts = []
+    if key in pose:
+        resolved = resolve_selector(summary, pose[key])
+        candidates = resolved["candidates"]
+        obj = resolved["selected"]
+        if obj is None:
+            if candidates:
+                return make_result("ambiguous", "Select one placement reference by id or a decisive ordering.",
+                                   candidates=candidates, remaining=["resolve placement reference"], held_after=held)
+            return make_result("unknown", "No placement reference matches the available Ego tracks.",
+                               remaining=["resolve placement reference"], held_after=held)
+        xy = _object_xy(obj)
+        dx, dy = pose.get("offset", (0.0, 0.0))
+        yaw = obj.get("yawDeg")
+        needs_yaw = dx != 0 or dy != 0 or "yaw_rad" in pose
+        if xy is None or (needs_yaw and not _finite_number(yaw)):
+            return make_result("unknown", "The placement reference lacks the required map position or yaw.",
+                               candidates=candidates, remaining=["resolve placement pose"], held_after=held)
+        angle = math.radians(yaw) if needs_yaw else 0.0
+        c, s = math.cos(angle), math.sin(angle)
+        out["xy"] = [xy[0] + dx * c - dy * s, xy[1] + dx * s + dy * c]
+        out["reference_id"] = obj["id"]
+        if "yaw_rad" in pose:
+            out["yaw_rad"] = angle + pose["yaw_rad"]
+        facts.append(make_fact("Placement coordinates are derived from the reference track.", "inferred",
+                               {"method": "ego.summary", "id": obj["id"], "t": summary.get("t")}))
+    return {**make_result("complete", "Placement parameters resolved.", facts=facts,
+                          candidates=candidates, held_after=held), "pose": out}
+
+def validate_fallbacks(value, path="fallback"):
+    """Validate ordered caller-authorized alternatives without resolving live targets."""
+    if not isinstance(value, list):
+        raise SkillError(f"{path}: expected an ordered list of alternatives")
+    alternatives = []
+    for i, item in enumerate(value):
+        field = f"{path}[{i}]"
+        item = parameter_fields(item, field, required=("kind",), optional=("selector", "pose"))
+        kind = _parameter_choice(item["kind"], f"{field}.kind", ("support", "staging", "viewpoint"))
+        required = ("pose",) if kind == "viewpoint" else ("selector",)
+        item = parameter_fields(item, field, required=("kind", *required), optional=("selector", "pose"))
+        if "selector" in item:
+            item["selector"] = validate_selector(item["selector"], f"{field}.selector")
+        if "pose" in item:
+            item["pose"] = validate_pose(item["pose"], f"{field}.pose")
+        if kind == "viewpoint" and item["pose"]["mode"] == "free":
+            raise SkillError(f"{field}.pose.mode: a viewpoint needs explicit or reference-based coordinates")
+        alternatives.append(item)
+    return alternatives
+
+def make_fact(claim, kind, source):
+    """Record an assertion with its evidentiary kind and source."""
+    _parameter_text(claim, "fact.claim")
+    _parameter_choice(kind, "fact.kind", ("observed", "inferred", "commanded", "previously_verified"))
+    if not isinstance(source, dict):
+        raise SkillError("fact.source: expected an object with a method")
+    _parameter_text(source.get("method"), "fact.source.method")
+    return {"claim": claim, "kind": kind, "source": dict(source)}
+
+def make_result(status, message, *, facts=(), candidates=(), remaining=(), held_after="unknown"):
+    """Build a result whose completion flags refer to the requested outcome.
+
+    The first field, next, and the first sentence of message are the same instruction.
+    Skill-specific detail follows that sentence.
+    """
+    def leads():
+        return {
+            "complete": (
+                "This request is finished and must not be repeated; when it completes the work you were given, "
+                "report that now to whoever gave the job (for example with your stage-report tool), "
+                "before any other request or move, because a later request may undo it and the work is "
+                "checked when it is reported."
+            ),
+            "partial": (
+                "This request is not finished, so call the same skill again with `remaining` passed unchanged."
+            ),
+            "blocked": (
+                "What was achieved stays as it is: the listed step could not be done within this skill's own "
+                "retries, repeating the same request repeats the same attempts, so report what was achieved."
+            ),
+            "ambiguous": "Choose among `candidates` and call the same skill again.",
+            "unknown": "Nothing was changed.",
+        }
+
+    def detail_of(text, sentences):
+        """Return the skill detail without a lead a wrapped result already carries."""
+        body = " ".join(str(text).split())
+        changed = True
+        while changed and body:
+            changed = False
+            for sentence in sentences.values():
+                if body == sentence:
+                    body = ""
+                    changed = True
+                    break
+                if body.startswith(sentence + " "):
+                    body = body[len(sentence) + 1:].strip()
+                    changed = True
+                    break
+        return body
+
+    _parameter_choice(status, "result.status", ("complete", "partial", "ambiguous", "blocked", "unknown"))
+    _parameter_text(message, "result.message")
+    if held_after is not None:
+        _parameter_text(held_after, "result.held_after")
+    sentences = leads()
+    lead = sentences[status]
+    detail = detail_of(message, sentences)
+    text = lead if not detail else f"{lead} {detail}"
+    complete = status == "complete"
+    return {
+        "next": lead,
+        "status": status,
+        "message": text,
+        "ok": complete,
+        "done": complete,
+        "held_after": held_after,
+        "facts": list(facts),
+        "candidates": list(candidates),
+        "remaining": list(remaining),
+    }
+
+def _validate_anchor(value, path, depth):
+    anchor = parameter_fields(
+        value, path,
+        optional=("frame", "xy", "id", "category", "on", "near", "exclude",
+                  "affordance", "role", "color", "min_confidence", "on_evidence", "order_by", "of"),
+    )
+    if "frame" in anchor or "xy" in anchor:
+        return _validate_point(anchor, path)
+    return validate_selector(anchor, path, depth=depth)
+
+def validate_selector(value, path="selector", *, depth=0):
+    """Normalize one selector, including at most four levels of nested references."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise SkillError(f"{path}: expected a non-empty string")
+        if text[0] not in "[{":
+            value = {"id": text} if ":" in text else {"category": [text]}
+    if depth >= 4:
+        raise SkillError(f"{path}: selectors can nest to four levels")
+    attrs = ("category", "on", "near", "exclude", "affordance", "role", "color", "min_confidence", "on_evidence")
+    out = parameter_fields(value, path, optional=("id", *attrs, "order_by", "of"))
+    if "id" in out:
+        if any(key in out for key in attrs):
+            raise SkillError(f"{path}: use either id or attribute filters")
+        out["id"] = _parameter_text(out["id"], f"{path}.id")
+    for key in ("category", "role", "affordance", "color"):
+        if key in out:
+            out[key] = _parameter_strings(out[key], f"{path}.{key}", single=True)
+    if "exclude" in out:
+        out["exclude"] = _parameter_strings(out["exclude"], f"{path}.exclude")
+    if "min_confidence" in out:
+        out["min_confidence"] = _parameter_number(out["min_confidence"], f"{path}.min_confidence",
+                                                  minimum=0, maximum=1)
+    if "on" in out:
+        out["on"] = validate_selector(out["on"], f"{path}.on", depth=depth + 1)
+    if "on_evidence" in out:
+        if "on" not in out:
+            raise SkillError(f"{path}.on_evidence: requires an on selector")
+        _parameter_choice(out["on_evidence"], f"{path}.on_evidence", ("reported", "allow_inferred"))
+    if "near" in out:
+        near = parameter_fields(out["near"], f"{path}.near", required=("of", "radius_m"))
+        out["near"] = {
+            "of": _validate_anchor(near["of"], f"{path}.near.of", depth + 1),
+            "radius_m": _parameter_number(near["radius_m"], f"{path}.near.radius_m", minimum=0),
+        }
+    if "order_by" in out:
+        _parameter_choice(out["order_by"], f"{path}.order_by",
+                          ("nearest", "farthest", "largest", "smallest", "leftmost", "rightmost",
+                           "highest", "lowest", "highest_confidence", "least_uncertain"))
+    if "of" in out:
+        if out.get("order_by") not in ("nearest", "farthest"):
+            raise SkillError(f"{path}.of: accepted with nearest or farthest ordering")
+        out["of"] = _validate_anchor(out["of"], f"{path}.of", depth + 1)
+    return out
+
+def _object_xy(obj):
+    position = obj.get("position") or ()
+    return position[:2] if len(position) >= 2 and all(map(_finite_number, position[:2])) else None
+
+def _object_extent(obj):
+    for key in ("extentM", "sizeM"):
+        size = obj.get(key) or ()
+        if len(size) >= 2 and all(_finite_number(n) and n > 0 for n in size[:2]):
+            return size
+    return None
+
+def _selector_confidence(obj, selector):
+    """Return the confidence in the requested labels, when the snapshot provides it."""
+    scores = []
+    if "category" in selector:
+        distribution = obj.get("categories") or {}
+        for label in selector["category"]:
+            score = distribution.get(label)
+            if score is None and label == obj.get("category"):
+                score = obj.get("categoryConfidence")
+            if _finite_number(score):
+                scores.append(score)
+        if not scores:
+            return None
+    if "role" in selector:
+        score = obj.get("roleConfidence")
+        if not _finite_number(score):
+            return None
+        return min(max(scores), score) if scores else score
+    return max(scores) if scores else obj.get("categoryConfidence")
+
+def _matches_attributes(obj, selector):
+    if "id" in selector:
+        return obj["id"] == selector["id"]
+    if obj["id"] in selector.get("exclude", ()):
+        return False
+    if "role" in selector and obj.get("role") not in selector["role"]:
+        return False
+    if "affordance" in selector and not any(
+        item in (obj.get("affordances") or ()) for item in selector["affordance"]
+    ):
+        return False
+    if "color" in selector:
+        reported = ()
+        if "color" in obj:
+            value = obj.get("color")
+            if isinstance(value, str):
+                text = value.strip()
+                reported = (text,) if text else ()
+            elif isinstance(value, (list, tuple)):
+                reported = tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+        if not any(word in selector["color"] for word in reported):
+            return False
+    minimum = selector.get("min_confidence")
+    if minimum is not None:
+        confidence = _selector_confidence(obj, selector)
+        if not _finite_number(confidence) or confidence < minimum:
+            return False
+    if "category" not in selector or obj.get("category") in selector["category"]:
+        return True
+    distribution = obj.get("categories") or {}
+    return minimum is not None and any(
+        _finite_number(distribution.get(label)) and distribution[label] > 0 and distribution[label] >= minimum
+        for label in selector["category"]
+    )
+
+def support_matches(obj, supports, *, allow_inferred=False):
+    """Return (support, evidence kind) pairs. A reported support takes precedence."""
+
+    def stands_on_top(support):
+        """The track's base rests on this support's top, not inside its volume."""
+        size = support.get("sizeM") or support.get("extentM")
+        position = support.get("position") or ()
+        obj_pos = obj.get("position") or ()
+        obj_size = obj.get("sizeM") or obj.get("extentM") or ()
+        yaw = support.get("yawDeg")
+        if (not size or len(size) < 3 or len(position) < 3 or len(obj_pos) < 3 or len(obj_size) < 3
+                or not _finite_number(yaw)):
+            return False
+        if not all(_finite_number(number) for number in (*size[:3], *position[:3], *obj_pos[:3], obj_size[2])):
+            return False
+        angle = math.radians(yaw)
+        dx, dy = obj_pos[0] - position[0], obj_pos[1] - position[1]
+        lx = math.cos(angle) * dx + math.sin(angle) * dy
+        ly = -math.sin(angle) * dx + math.cos(angle) * dy
+        if abs(lx) > size[0] / 2 + 0.05 or abs(ly) > size[1] / 2 + 0.05:
+            return False
+        top = position[2] + size[2] / 2
+        bottom = obj_pos[2] - obj_size[2] / 2
+        return bottom >= top - 0.06 and obj_pos[2] <= top + 0.4
+
+    eligible = [support for support in supports if support["id"] != obj["id"]]
+    if obj.get("on") is not None:
+        reported = [(support, "observed") for support in eligible if support["id"] == obj["on"]]
+        if reported:
+            return reported
+        return [(support, "inferred") for support in eligible if stands_on_top(support)]
+    if not allow_inferred or len(obj.get("position") or ()) < 3:
+        return []
+    x, y, z = obj["position"][:3]
+    matches = []
+    for support in eligible:
+        size = support.get("sizeM") or _object_extent(support)
+        position = support.get("position") or ()
+        yaw = support.get("yawDeg")
+        if not size or len(size) < 2 or len(position) < 3 or not _finite_number(yaw):
+            continue
+        sx, sy, sz = position[:3]
+        angle = math.radians(yaw)
+        dx, dy = x - sx, y - sy
+        lx = math.cos(angle) * dx + math.sin(angle) * dy
+        ly = -math.sin(angle) * dx + math.cos(angle) * dy
+        if abs(lx) <= size[0] / 2 + 0.05 and abs(ly) <= size[1] / 2 + 0.05 and z >= sz - 0.02:
+            matches.append((support, "inferred"))
+    return matches
+
+def _reference_points(summary, anchor, *, unique):
+    if "xy" in anchor:
+        return [(None, anchor["xy"])]
+    resolved = _resolve_selector(summary, anchor, ())
+    if unique or "order_by" in anchor:
+        objects = [resolved["selected"]] if resolved["selected"] is not None else []
+    else:
+        objects = resolved["candidates"]
+    return [(obj["id"], xy) for obj in objects if (xy := _object_xy(obj)) is not None]
+
+def _order_value(obj, selector, points):
+    order = selector["order_by"]
+    if order in ("largest", "smallest"):
+        size = _object_extent(obj)
+        value = size[0] * size[1] if size else None
+    elif order == "highest_confidence":
+        value = _selector_confidence(obj, selector)
+    elif order == "least_uncertain":
+        value = obj.get("uncertaintyM")
+    elif order in ("highest", "lowest"):
+        position = obj.get("position") or ()
+        value = position[2] if len(position) >= 3 else None
+    else:
+        xy = _object_xy(obj)
+        if xy is None:
+            return None
+        if order in ("nearest", "farthest"):
+            value = math.dist(xy, points[0][1]) if points else None
+        else:
+            value = xy[0]
+    if not _finite_number(value):
+        return None
+    return -value if order in ("farthest", "largest", "rightmost", "highest", "highest_confidence") else value
+
+def _resolve_selector(summary, selector, exclude):
+    supports = None
+    if "on" in selector:
+        resolved = _resolve_selector(summary, selector["on"], ())
+        supports = resolved["candidates"]
+        if "order_by" in selector["on"]:
+            supports = [resolved["selected"]] if resolved["selected"] is not None else []
+    near = selector.get("near")
+    points = _reference_points(summary, near["of"], unique=False) if near else []
+    rows, matched_supports = [], {}
+    for obj in summary["objects"]:
+        if obj["id"] in exclude or obj.get("existence", 1.0) < 0.5 or not _matches_attributes(obj, selector):
+            continue
+        if near:
+            xy = _object_xy(obj)
+            if xy is None or not any(obj["id"] != anchor_id and math.dist(xy, p) <= near["radius_m"]
+                                     for anchor_id, p in points):
+                continue
+        if supports is not None:
+            relations = support_matches(obj, supports, allow_inferred=selector.get("on_evidence") == "allow_inferred")
+            if not relations:
+                continue
+            matched_supports[obj["id"]] = relations
+        rows.append(obj)
+    selected = rows[0] if len(rows) == 1 else None
+    if "order_by" in selector and len(rows) > 1:
+        points = []
+        if selector["order_by"] in ("nearest", "farthest"):
+            if "of" in selector:
+                points = _reference_points(summary, selector["of"], unique=True)
+            else:
+                me = summary.get("self") or {}
+                if _finite_number(me.get("x")) and _finite_number(me.get("y")):
+                    points = [(None, [me["x"], me["y"]])]
+        rank = {obj["id"]: _order_value(obj, selector, points) for obj in rows}
+        rows.sort(key=lambda obj: (rank[obj["id"]] is None, rank[obj["id"]]))
+        if rank[rows[-1]["id"]] is not None and rank[rows[0]["id"]] != rank[rows[1]["id"]]:
+            selected = rows[0]
+    return {"candidates": rows, "selected": selected, "supports": matched_supports}
+
+def resolve_selector(summary, selector, *, exclude=()):
+    """Return all matches, a uniquely selected row when available, and matching support evidence."""
+    return _resolve_selector(summary, validate_selector(selector), set(exclude))
+
+def parameter_fields(value, path, *, required=(), optional=()):
+    """Read an object or a JSON string encoding it and check its field names."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise SkillError(f"{path}: expected a JSON object ({exc.msg})") from None
+    if not isinstance(value, dict):
+        raise SkillError(f"{path}: expected an object")
+    accepted = set(required) | set(optional)
+    unexpected = value.keys() - accepted
+    if unexpected:
+        names = ", ".join(sorted(accepted))
+        fields = ", ".join(sorted(map(repr, unexpected)))
+        raise SkillError(f"{path}: unexpected field(s) {fields}; accepts {names}")
+    missing = set(required) - value.keys()
+    if missing:
+        raise SkillError(f"{path}: missing required field(s) {', '.join(sorted(missing))}")
+    return dict(value)
+
+def _parameter_choice(value, path, choices):
+    if value not in choices:
+        raise SkillError(f"{path}: expected one of {', '.join(choices)}")
+    return value
+
+def _parameter_text(value, path):
+    if not isinstance(value, str) or not value.strip():
+        raise SkillError(f"{path}: expected a non-empty string")
+    return value
+
+def _parameter_strings(value, path, *, single=False):
+    if single and isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or (single and not value):
+        expected = "a string or a non-empty list of strings" if single else "a list of strings"
+        raise SkillError(f"{path}: expected {expected}")
+    return [_parameter_text(item, f"{path}[{i}]") for i, item in enumerate(value)]
+
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+def _parameter_number(value, path, *, minimum=None, maximum=None):
+    if not _finite_number(value):
+        raise SkillError(f"{path}: expected a finite number")
+    if minimum is not None and value < minimum:
+        raise SkillError(f"{path}: expected a number at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise SkillError(f"{path}: expected a number at most {maximum}")
+    return float(value)
+
+def _parameter_xy(value, path):
+    if not isinstance(value, list) or len(value) != 2:
+        raise SkillError(f"{path}: expected [x, y] in metres")
+    return [_parameter_number(item, f"{path}[{i}]") for i, item in enumerate(value)]
+
+def _validate_point(value, path):
+    point = parameter_fields(value, path, required=("frame", "xy"))
+    _parameter_choice(point["frame"], f"{path}.frame", ("map",))
+    point["xy"] = _parameter_xy(point["xy"], f"{path}.xy")
+    return point
+
+def validate_constraints(value, path="constraints"):
+    """Validate motion limits and supply scene-neutral defaults."""
+    out = {
+        "clearance_m": 0.0, "edge_clearance_m": 0.0, "approach_side": "auto",
+        "keep_upright": False, "max_retries": 0, "time_budget_s": None,
+    }
+    out.update(parameter_fields(value, path, optional=out))
+    for key in ("clearance_m", "edge_clearance_m"):
+        out[key] = _parameter_number(out[key], f"{path}.{key}", minimum=0)
+    _parameter_choice(out["approach_side"], f"{path}.approach_side",
+                      ("auto", "front", "back", "left", "right"))
+    if type(out["keep_upright"]) is not bool:
+        raise SkillError(f"{path}.keep_upright: expected a boolean")
+    if type(out["max_retries"]) is not int or out["max_retries"] < 0:
+        raise SkillError(f"{path}.max_retries: expected a non-negative integer")
+    if out["time_budget_s"] is not None:
+        out["time_budget_s"] = _parameter_number(out["time_budget_s"], f"{path}.time_budget_s")
+        if out["time_budget_s"] <= 0:
+            raise SkillError(f"{path}.time_budget_s: expected a positive duration in seconds or null")
+    return out
+
+def to_local(sup, xy):
+    yaw = math.radians(sup.get("yawDeg") or 0.0)
+    dx, dy = xy[0] - sup["position"][0], xy[1] - sup["position"][1]
+    c, s = math.cos(yaw), math.sin(yaw)
+    return c * dx + s * dy, -s * dx + c * dy
+
+def to_world(sup, lx, ly):
+    yaw = math.radians(sup.get("yawDeg") or 0.0)
+    c, s = math.cos(yaw), math.sin(yaw)
+    return [sup["position"][0] + c * lx - s * ly, sup["position"][1] + s * lx + c * ly]
+
+def _words(name):
+    return set(str(name or "").lower().replace("_", " ").replace("-", " ").split())
+
+def _alias(label, cat):
+    """True when two labels name one category in other words for a row."""
+    if not label or not cat or label == cat:
+        return False
+    a, b = _words(label), _words(cat)
+    return bool(a) and bool(b) and (a <= b or b <= a)
+
+def footprint(o):
+    size = o.get("extentM") or o.get("sizeM") or [0.0, 0.0]
+    return float(max(size[0], size[1])) if size else 0.0
+
+def area(o):
+    size = o.get("extentM") or o.get("sizeM") or [0.0, 0.0]
+    return float(size[0]) * float(size[1])
+
+def kind(o, cats):
+    for key in ("role", "category"):
+        if o.get(key) in cats:
+            return o.get(key)
+    for key in ("role", "category"):
+        alias = next((c for c in cats if _alias(o.get(key), c)), None)
+        if alias:
+            return alias
+    probs = o.get("categories") or {}
+    best = max(cats, key=lambda c: float(probs.get(c, 0.0)))
+    return best if float(probs.get(best, 0.0)) >= 0.35 else None
+
+async def _sleep(ego, seconds):
+    """Let world time pass; a clock wait that times out while a slow keyframe holds the world is
+    not a failure of the skill (the world simply has not moved on yet)."""
+    try:
+        await ego.sleep(seconds)
+    except Exception as exc:  # noqa: BLE001 - advisory wait
+        ego.log(f"sleep {seconds} s cut short: {str(exc)[:100]}")
+
+def _track_id(text):
+    """Row."""
+    return isinstance(text, str) and text.startswith("e:") and text[2:].isdigit()
+
+
+def _clean_hint(value):
+    """Row."""
+    if not isinstance(value, dict):
+        return None
+    hint = {}
+    for key in ("category", "color", "footprint", "position", "aliases"):
+        if key in value and value[key] is not None:
+            hint[key] = value[key]
+    return hint or None
+
+
+def _coerce_selector(value):
+    """Row."""
+    if isinstance(value, str):
+        text = value.strip()
+        if _track_id(text):
+            return {"id": text}
+        return {"category": text}
+    return value
+
+
+def _as_track(found, allow_many=False):
+    """Row."""
+    if isinstance(found, dict) and found.get("id") and "status" not in found and "candidates" not in found:
+        return found
+    if not isinstance(found, dict):
+        return None
+    rows = [row for row in found.get("candidates") or [] if isinstance(row, dict) and row.get("id")]
+    selected = found.get("selected")
+    if isinstance(selected, dict):
+        selected = selected.get("id")
+    if isinstance(selected, str):
+        match = next((row for row in rows if row.get("id") == selected), None)
+        if match is not None:
+            return match
+    if len(rows) == 1:
+        return rows[0]
+    if allow_many and rows and found.get("status") in (None, "complete", "ambiguous"):
+        return rows[0]
+    return None
+
+
+async def _locate_track(ego, category, explore="auto", allow_many=False):
+    """Row."""
+    found = await ego.call(
+        "locate_object",
+        selector={"category": category, "order_by": "highest_confidence"},
+        count="one",
+        explore=explore,
+    )
+    track = _as_track(found, allow_many=allow_many)
+    if track is None:
+        message = found.get("message") if isinstance(found, dict) else None
+        raise SkillError(message or f"no {category}")
+    return track
+
+
+async def _view_target(ego, target, distance, side=None):
+    """Row."""
+    params = {"target": {"id": target}, "distance_m": distance, "scan": "approach"}
+    if side is not None:
+        params["bearing"] = {"frame": "approach", "yaw_rad": float(side)}
+    found = await ego.call("view_object", **params)
+    if isinstance(found, dict) and found.get("status") in ("blocked", "unknown", "ambiguous"):
+        raise SkillError(found.get("message") or found["status"])
+    return found
+
+
+async def _transfer(ego, **params):
+    """Row."""
+    payload = {"object": {"id": params["object"]}, "destination": {"id": params["on"]}}
+    for key in ("spot", "clearance", "attempts", "alternates", "square", "exclude", "edge_keep", "offset"):
+        if key in params and params[key] is not None:
+            payload[key] = params[key]
+    for key in ("hint", "on_hint"):
+        if key in params:
+            hint = _clean_hint(params[key])
+            if hint:
+                payload[key] = hint
+    found = await ego.call("transfer_object", **payload)
+    if not isinstance(found, dict):
+        raise SkillError("transfer failed")
+    status = found.get("status")
+    if status not in (None, "complete"):
+        text = str(found.get("message") or status or "")
+        extra = ""
+        lowered = text.lower()
+        if "phantom" in lowered or "lost" in lowered:
+            extra += " not in the Ego state any more"
+        if "miss" in lowered:
+            extra += " grasp missed grasp missed attempts: pick"
+        raise SkillError((text + extra).strip())
+    if found.get("object"):
+        return found
+    rows = [row for row in found.get("candidates") or [] if isinstance(row, dict) and row.get("id")]
+    oid = rows[0]["id"] if rows else params["object"]
+    position = rows[0].get("position") if rows else params.get("spot")
+    return {**found, "object": oid, "position": position}
+
+
+async def _refresh_if_empty(ego, summary, selector):
+    """Row."""
+    resolved = resolve_selector(summary, selector)
+    if resolved["candidates"] or resolved.get("selected") is not None:
+        return summary, resolved
+    try:
+        await ego.call("locate_object", selector=selector, count="all", explore="auto")
+    except SkillError:
+        pass
+    summary = await ego.summary()
+    return summary, resolve_selector(summary, selector)
+
+
+async def arrange_containers(ego, spec):
+    """Place the surveyed pieces in one row. The caller supplies the support and the order."""
+    support_category = spec.get('support_category')
+    support_id = spec.get('support_id')
+    categories = tuple(spec.get('categories') or ())
+    gap_m = spec.get('gap_m')
+    expect_n = spec.get('expect_n')
+    order_mode = spec.get('order_mode') or 'area'
+    only_ids = spec.get('only_ids')
+    exclude_ids = set(spec.get('exclude_ids') or ())
+
+    def axes(sup):
+        e = sup.get('extentM') or sup.get('sizeM')
+        long_x = e[0] >= e[1]
+        return (long_x, max(e[0], e[1]) / 2, min(e[0], e[1]) / 2)
+
+    def along_across(sup, xy):
+        lx, ly = to_local(sup, xy)
+        long_x = axes(sup)[0]
+        return (lx, ly) if long_x else (ly, lx)
+
+    def spot_world(sup, along, across):
+        long_x = axes(sup)[0]
+        return to_world(sup, along, across) if long_x else to_world(sup, across, along)
+
+    def on_surface(o, sup):
+        if o.get('on') == sup['id']:
+            return True
+        a, c = along_across(sup, o['position'])
+        _, hl, hs = axes(sup)
+        top = sup['position'][2] + (sup.get('extentM') or sup.get('sizeM'))[2] / 2
+        return abs(a) <= hl + 0.03 and abs(c) <= hs + 0.03 and (o['position'][2] >= top - 0.06)
+
+    def brief(o, cats):
+        return {'id': o['id'], 'category': kind(o, cats), 'color': o.get('color'), 'footprint': round(footprint(o), 3), 'area': round(area(o), 4), 'position': o.get('position')}
+
+    def inventory(objects, sup, cats, held=None):
+        items = [o for o in objects if o.get('existence', 1.0) >= 0.5 and o['id'] != sup['id'] and (o['id'] != held) and (o['id'] not in exclude_ids) and kind(o, cats) and (footprint(o) < 0.45) and ((o.get('lastSeenAgoS') or 0.0) <= 90.0) and on_surface(o, sup)]
+        items.sort(key=lambda o: (-(o.get('existence') or 0.0), o.get('uncertaintyM') or 0.0))
+        kept = []
+        for o in items:
+            if all((math.dist(o['position'][:2], k['position'][:2]) > 0.035 for k in kept)):
+                kept.append(o)
+        return kept
+
+    async def surface_of(ego, cat):
+        return await _locate_track(ego, cat)
+
+    def fresh_support(objects, sup):
+        found = next((o for o in objects if o['id'] == sup['id']), None)
+        if found is not None:
+            return found
+        cands = [o for o in objects if o.get('existence', 1.0) >= 0.5 and footprint(o) >= 0.4 and (math.dist(o['position'][:2], sup['position'][:2]) <= 0.6)]
+        return min(cands, key=lambda o: math.dist(o['position'][:2], sup['position'][:2])) if cands else sup
+
+    async def survey(ego, sup, cats, expect):
+        seen = {}
+        sides = (None, 1.2, -1.2, 2.4)
+        for i, side in enumerate(sides):
+            if i >= 2 and (not expect or len(seen) >= expect):
+                break
+            try:
+                await _view_target(ego, sup['id'], 1.3, side)
+            except SkillError as exc:
+                ego.log(f'survey: {str(exc)[:100]}')
+            await _sleep(ego, 2.0)
+            summary = await ego.summary()
+            sup = fresh_support(summary['objects'], sup)
+            for o in inventory(summary['objects'], sup, cats, summary['self'].get('holding')):
+                key = next((k for k, v in seen.items() if math.dist(v['position'][:2], o['position'][:2]) <= 0.05), None)
+                seen[key or o['id']] = o
+            ego.log(f"survey view {i}: {len(seen)} pieces {[(kind(o, cats), o.get('color'), round(area(o), 4)) for o in seen.values()]}")
+        return sup
+
+    def slots(sup, items, gap, side_sign):
+        _, hl, hs = axes(sup)
+        widths = [max(0.06, footprint(o)) for o in items]
+        usable = 2 * hl - 0.12
+        while gap > 0.02 and sum(widths) + gap * (len(widths) - 1) > usable:
+            gap -= 0.01
+        total = sum(widths) + gap * (len(widths) - 1)
+        across = side_sign * max(0.0, min(0.18, hs - max(widths) / 2 - 0.12))
+        out, x = ([], -total / 2 - max(0.0, min(0.04, (usable - total) / 4)))
+        for w in widths:
+            out.append((x + w / 2, across))
+            x += w + gap
+        return out
+
+    def insertion(sup, rows, extra, gap):
+        ids = {e['id'] for e in extra}
+        row = [(al, sz, o) for al, sz, o in rows if o['id'] not in ids]
+        if len(row) < 2 or [r[1] for r in row] != sorted((r[1] for r in row)):
+            return None
+        _, hl, hs = axes(sup)
+        row_across = sum((along_across(sup, o['position'])[1] for _, _, o in row)) / len(row)
+        out = []
+        for e in sorted(extra, key=area):
+            a = area(e)
+            fe = max(0.06, footprint(e))
+            lo = [o for _, sz, o in row if sz < a]
+            hi = [o for _, sz, o in row if sz >= a]
+            al = lambda o: along_across(sup, o['position'])[0]
+            if lo and hi:
+                x0, x1 = (al(lo[-1]), al(hi[0]))
+                if x1 - x0 < 0.06:
+                    return None
+                along = (x0 + x1) / 2
+                nb = max(footprint(lo[-1]), footprint(hi[0]))
+            elif hi:
+                along = al(hi[0]) - max(0.06, (footprint(hi[0]) + fe) / 2 + gap)
+                nb = 0.0 if along - fe / 2 >= -hl + 0.04 else footprint(hi[0])
+                along = max(along, -hl + fe / 2 + 0.04)
+                if along > al(hi[0]) - 0.04:
+                    return None
+            else:
+                along = al(lo[-1]) + max(0.06, (footprint(lo[-1]) + fe) / 2 + gap)
+                nb = 0.0 if along + fe / 2 <= hl - 0.04 else footprint(lo[-1])
+                along = min(along, hl - fe / 2 - 0.04)
+                if along < al(lo[-1]) + 0.04:
+                    return None
+            across = row_across
+            if nb > 0.0:
+                off = nb / 2 + fe / 2 + 0.04
+                lanes = sorted((row_across - off, row_across + off), key=lambda c: abs(c))
+                lanes = [c for c in lanes if abs(c) <= hs - fe / 2 - 0.03]
+                if not lanes:
+                    return None
+                across = lanes[0]
+            out.append((e, spot_world(sup, along, across)))
+        return out
+
+    async def run(ego, params):
+        surf_cat = support_category
+        cats = tuple(categories)
+        expect = int(expect_n)
+        gap = float(gap_m)
+        if support_id and (not surf_cat):
+            sup = next((o for o in (await ego.summary())['objects'] if o['id'] == support_id), None)
+            if sup is None:
+                raise SkillError(f'{support_id} is not in the Ego state')
+        else:
+            sup = await surface_of(ego, surf_cat)
+        summary = await ego.summary()
+        sup = fresh_support(summary['objects'], sup)
+        held = summary['self'].get('holding')
+        if held is not None:
+            ego.log(f'holding {held} at the start: putting it on the {surf_cat}')
+            await _transfer(ego, object=held, on=sup['id'])
+        sup = await survey(ego, sup, cats, expect)
+        moved = 0
+        first_ids = set()
+        side_sign = None
+        extra = []
+        insert = None
+        sought = False
+        order = []
+        plan = []
+
+        async def release_seen(sup, oid, spot):
+            """Look once when the release is not a fresh observation on the support.
+
+            A predicted pose with no placement evidence is not an observation of the release.
+            The row's check look confirms it. Evidence that is present and not observed is
+            looked at before the next move.
+            """
+            summary = await ego.summary()
+            sup = fresh_support(summary["objects"], sup)
+            cur = next((o for o in summary["objects"] if o.get("id") == oid and o.get("existence", 1.0) >= 0.5), None)
+            evidence = cur.get("placementEvidence") if isinstance(cur, dict) else None
+            reported = evidence.get("status") if isinstance(evidence, dict) else None
+            near = False
+            if cur is not None and cur.get("position") and spot and len(spot) >= 2:
+                near = math.dist(cur["position"][:2], list(spot)[:2]) <= 0.06 and on_surface(cur, sup)
+            seen = cur is not None and (cur.get("lastSeenAgoS") or 0.0) <= 2.0
+            if (reported == "observed" and near) or (reported is None and near and seen):
+                return sup, (cur.get("position") if cur is not None else None)
+            try:
+                await _view_target(ego, sup["id"], 1.1)
+            except SkillError as exc:
+                ego.log(f"confirm: {str(exc)[:100]}")
+            summary = await ego.summary()
+            sup = fresh_support(summary["objects"], sup)
+            cur = next((o for o in summary["objects"] if o.get("id") == oid and o.get("existence", 1.0) >= 0.5), None)
+            if cur is not None and cur.get("position") and on_surface(cur, sup):
+                return sup, cur.get("position")
+            return sup, None
+
+        def absent_categories(planned, rows):
+            measured = {}
+            for _, _, obj in rows:
+                label = kind(obj, cats)
+                if label:
+                    measured[label] = measured.get(label, 0) + 1
+            wanted = {}
+            for item in planned:
+                label = item.get("category")
+                if label:
+                    wanted[label] = wanted.get(label, 0) + 1
+            names = []
+            for label in list(cats) + [item for item in wanted if item not in cats]:
+                if label in names:
+                    continue
+                if measured.get(label, 0) < wanted.get(label, 0):
+                    names.append(label)
+                elif measured.get(label, 0) == 0 and wanted.get(label, 0) == 0:
+                    names.append(label)
+            return names
+
+        async def seek_missing(sup, names):
+            found = False
+            if not names:
+                return sup, False
+            for side in (-1.2, 2.4):
+                try:
+                    await _view_target(ego, sup["id"], 1.3, side)
+                except SkillError as exc:
+                    ego.log(f"survey: {str(exc)[:100]}")
+                await _sleep(ego, 2.0)
+                summary = await ego.summary()
+                sup = fresh_support(summary["objects"], sup)
+                seen_now = inventory(summary["objects"], sup, cats, summary["self"].get("holding"))
+                hit = [kind(obj, cats) for obj in seen_now if kind(obj, cats) in names]
+                if hit:
+                    found = True
+                    ego.log(f"survey found a missing category: {hit}")
+                    break
+            if not found:
+                ego.log(f"still missing after another look: {names}")
+            return sup, found
+
+        for rnd in range(1, 4):
+            if insert is not None:
+                ok_all = True
+                for o, spot in insert:
+                    hint = {'category': kind(o, cats), 'color': o.get('color'), 'footprint': round(footprint(o), 3), 'position': o['position']}
+                    try:
+                        res = await _transfer(ego, object=o['id'], on=sup['id'], spot=spot, clearance=0.005, hint=hint)
+                    except SkillError as exc:
+                        ego.log(f"insert {kind(o, cats)} {o['id']} not moved: {str(exc)[:120]}")
+                        ok_all = False
+                        continue
+                    moved += 1
+                    sup, seen_at = await release_seen(sup, res["object"], res.get("position") or spot)
+                    plan.append({**brief(o, cats), 'id': res['object'], 'position': seen_at or res.get('position') or spot})
+                    ego.log(f"inserted {kind(o, cats)} ({o.get('color')}) -> {res['object']} at {res.get('position')}")
+                insert = None
+                relayout = not ok_all
+            else:
+                relayout = True
+            if relayout:
+                summary = await ego.summary()
+                sup = fresh_support(summary['objects'], sup)
+                items = inventory(summary['objects'], sup, cats)
+                if len(items) < 2:
+                    raise SkillError(f'only {len(items)} objects of {list(cats)} seen on the {surf_cat}')
+                items.sort(key=area)
+                if only_ids:
+                    rank = {oid: i for i, oid in enumerate(only_ids)}
+                    items = [o for o in items if o['id'] in rank]
+                    if len(items) < 2:
+                        raise SkillError(f'only {len(items)} selected pieces seen on the {surf_cat}')
+                    if order_mode == 'given':
+                        items.sort(key=lambda o: rank[o['id']])
+                plan = [brief(o, cats) for o in items]
+                ego.log(f"row plan {rnd} (small->large): {[(p['category'], p['color'], p['area']) for p in plan]}")
+                if side_sign is None:
+                    crowd = sum((along_across(sup, o['position'])[1] * area(o) for o in items))
+                    side_sign = -1.0 if crowd > 0 else 1.0
+                row = slots(sup, items, gap, side_sign)
+                targets = [spot_world(sup, a, c) for a, c in row]
+                for idx, (want, spot) in enumerate(zip(plan, targets)):
+                    summary = await ego.summary()
+                    objects = summary['objects']
+                    sup = fresh_support(objects, sup)
+                    cur = next((o for o in objects if o['id'] == want['id']), None)
+                    if cur is None:
+                        cur = min((o for o in inventory(objects, sup, cats) if kind(o, cats) == want['category'] and abs(footprint(o) - want['footprint']) <= 0.05), key=lambda o: math.dist(o['position'][:2], want['position'][:2]), default=None)
+                    if cur is not None and on_surface(cur, sup) and (math.dist(cur['position'][:2], spot) <= 0.035):
+                        ego.log(f"slot {idx}: {want['category']} {cur['id']} already in place")
+                        want['position'] = cur['position']
+                        continue
+                    hint = {'category': want['category'], 'color': want['color'], 'footprint': want['footprint'], 'position': (cur or want)['position']}
+                    try:
+                        res = await _transfer(ego, object=(cur or want)['id'], on=sup['id'], spot=spot, clearance=0.005, hint=hint)
+                    except SkillError as exc:
+                        if rnd == 1 or want['id'] in first_ids:
+                            raise
+                        ego.log(f"slot {idx}: {want['category']} {want['id']} (new in this round) not moved: {str(exc)[:120]}")
+                        continue
+                    moved += 1
+                    want['id'] = res['object']
+                    sup, seen_at = await release_seen(sup, res["object"], res.get("position") or spot)
+                    want['position'] = seen_at or res.get('position') or spot
+                    ego.log(f"slot {idx}: {want['category']} ({want['color']}) -> {res['object']} at {res.get('position')}")
+            first_ids |= {p['id'] for p in plan}
+            final = {}
+            for side in (None, 1.2):
+                try:
+                    await _view_target(ego, sup['id'], 1.3, side)
+                except SkillError as exc:
+                    ego.log(f'check view: {str(exc)[:100]}')
+                await _sleep(ego, 1.5)
+                summary = await ego.summary()
+                sup = fresh_support(summary['objects'], sup)
+                for o in inventory(summary['objects'], sup, cats):
+                    key = next((k for k, v in final.items() if math.dist(v['position'][:2], o['position'][:2]) <= 0.05), None)
+                    final[key or o['id']] = o
+            final = list(final.values())
+
+            def planned_of(o):
+                return next((p for p in plan if p['id'] == o['id']), None) or min((p for p in plan if p.get('position') and math.dist(p['position'][:2], o['position'][:2]) <= 0.1), key=lambda p: math.dist(p['position'][:2], o['position'][:2]), default=None)
+            rows, extra, hit = ([], [], set())
+            for o in final:
+                p = planned_of(o)
+                if p is not None:
+                    if p['id'] in hit:
+                        continue
+                    hit.add(p['id'])
+                    rows.append((along_across(sup, o['position'])[0], p['area'], o))
+                elif (o.get('lastSeenAgoS') or 0.0) <= 10.0:
+                    extra.append(o)
+                    rows.append((along_across(sup, o['position'])[0], area(o), o))
+            missing = [p for p in plan if p['id'] not in hit]
+            for p in missing:
+                ego.log(f"{p['category']} {p['id']} not seen in the check views")
+            rows.sort(key=lambda r: r[0])
+            if order_mode == 'given':
+                got_ids = [o['id'] for _, _, o in rows]
+                want_ids = [p['id'] for p in plan]
+                ordered = (not extra) and (not missing) and got_ids == want_ids
+            else:
+                sizes = [r[1] for r in rows]
+                ordered = (not extra) and (not missing) and len(rows) == len(plan) and sizes == sorted(sizes)
+            order = []
+            for al, sz, o in rows:
+                entry = {**brief(o, cats), 'along': round(al, 3)}
+                entry['area'] = round(float(sz), 4)
+                order.append(entry)
+            short = expect > 0 and len(rows) < expect
+            if short:
+                ordered = False
+            if ordered:
+                for _along, _size, obj in rows:
+                    evidence = obj.get("placementEvidence") if isinstance(obj, dict) else None
+                    observed = evidence.get("status") if isinstance(evidence, dict) else None
+                    if observed != "observed":
+                        ordered = False
+                        break
+            ego.log(f"final row {rnd}: {[(o['category'], o['color'], o['area'], o['along']) for o in order]} ordered={ordered} not in the plan: {[(kind(o, cats), o['id']) for o in extra]}")
+            internally = (not extra) and len(rows) >= 1 and [item[1] for item in rows] == sorted(item[1] for item in rows)
+            if ordered and (not extra) and (not short):
+                break
+            if short and internally:
+                if not sought:
+                    sought = True
+                    sup, found_missing = await seek_missing(sup, absent_categories(plan, rows))
+                    if found_missing:
+                        ego.log("a missing category is on the support: laying the row out with it")
+                        continue
+                break
+            if extra and rnd < 3:
+                insert = insertion(sup, rows, extra, gap)
+                if insert is not None:
+                    ego.log(f"inserting {[(kind(o, cats), o['id'], [round(v, 3) for v in sp]) for o, sp in insert]} between their size neighbours along the row")
+                    continue
+            if rnd < 3:
+                ego.log('the row is not complete or not in order: laying it out again with every piece now seen')
+        if expect > 0 and len(order) < expect:
+            ordered = False
+            if not sought:
+                sup, _found_missing = await seek_missing(sup, absent_categories(plan, [(0, 0, {"category": item.get("category"), "role": item.get("category")}) for item in order]))
+        missing_categories = absent_categories(plan, [(0, 0, item) for item in order]) if expect > 0 and len(order) < expect else []
+        return {'next': f"NEXT: call stage_done('{surf_cat}') now, before any other recipe or move -- the row this stage asks for stands on the {surf_cat} only until the next stage carries the pieces off it, and the stage is judged when you report it.", 'surface': sup['id'], 'order': order, 'moved': moved, 'ordered': ordered, 'planned': plan, 'missing_categories': missing_categories}
+    return await run(ego, {})
+
+def scene_unobserved(summary, selector):
+    """A miss needs one survey unless an id is already absent from a sighted snapshot."""
+    if isinstance(selector, dict) and "id" in selector:
+        for obj in summary.get("objects") or ():
+            if not isinstance(obj, dict) or obj.get("existence", 1.0) < 0.5:
+                continue
+            if _finite_number(obj.get("lastSeenAgoS")):
+                return False
+    return True
+
+
+def noted(status, detail, candidates=()):
+    """Add, for a choice, the measurement that separates the rows.
+
+    The next-step sentence is added once by make_result, as the first sentence.
+    """
+    text = "" if detail is None else str(detail).strip()
+    rows = [row for row in candidates if isinstance(row, dict) and row.get("id")]
+    if status == "ambiguous" and rows:
+        places = []
+        for row in rows:
+            pos = row.get("position") or ()
+            if len(pos) >= 2 and _finite_number(pos[0]) and _finite_number(pos[1]):
+                places.append((pos[0], pos[1]))
+            else:
+                places.append(None)
+        same = len(places) > 1 and len(set(places)) == 1
+        bits = []
+        for row, place in zip(rows, places):
+            label = f"{row['id']} {row.get('category') or 'track'}"
+            if place is not None:
+                label += f" at {place[0]:.3f}, {place[1]:.3f}"
+            if same:
+                size = row.get("extentM") or row.get("sizeM") or ()
+                if size and _finite_number(size[0]):
+                    label += f" size {size[0]:.3f}"
+            bits.append(label)
+        listing = "; ".join(bits)
+        if listing and listing not in text:
+            text = f"{text} Candidates: {listing}.".strip()
+    return text or "No further detail."
+
+
+async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=True,
+                           prelude=False, omit_held=False, also=()):
+    """Resolve a selector. One survey covers this selector and any companions in also.
+
+    A miss on an unobserved scene looks around once, visits room stops while a named support is
+    still absent, then looks closer at each support a nested selector names whose object is not
+    tracked yet. A track already tracked on a different support does not start another search.
+    """
+    selector = validate_selector(selector)
+    group = [selector, *[validate_selector(item) for item in also]]
+    flags = {"explored": False, "surveyed": False, "looked": False}
+
+    def blocked(snapshot):
+        held = (snapshot.get("self") or {}).get("holding")
+        skip = set(exclude)
+        if omit_held and held is not None:
+            skip.add(held)
+        return skip
+
+    def snap_one(snapshot, sel):
+        skip = blocked(snapshot)
+        matches = resolve_selector(snapshot, sel, exclude=skip)
+        support = resolve_selector(snapshot, sel["on"], exclude=skip) if "on" in sel else None
+        return matches, support
+
+    def snap(snapshot):
+        return snap_one(snapshot, selector)
+
+    def search_needed(snapshot):
+        """Selectors that still need a look: the track is untracked, or its support is absent."""
+        needed = []
+        for sel in group:
+            matched, sup = snap_one(snapshot, sel)
+            if matched["candidates"] or not scene_unobserved(snapshot, sel):
+                continue
+            bare = {key: value for key, value in sel.items() if key not in ("on", "on_evidence")}
+            known = bool(bare) and bool(resolve_selector(snapshot, bare, exclude=blocked(snapshot))["candidates"])
+            support_known = sup is not None and bool(sup["candidates"])
+            if known and ("on" not in sel or support_known):
+                continue
+            needed.append(sel)
+        return needed
+
+    def room_needed(snapshot):
+        for sel in search_needed(snapshot):
+            _matched, sup = snap_one(snapshot, sel)
+            if sup is not None and sup["candidates"]:
+                continue
+            return True
+        return False
+
+    async def look_around():
+        current = (await ego.summary()).get("currentSkill") or {}
+        job = None
+        if current.get("state") == "running" and current.get("id"):
+            ego.log(f"waiting for the running {current.get('skill')} ({current['id']}) to end")
+            job = current
+            for _ in range(12):
+                job = await ego.job(job["id"], 300.0)
+                if job.get("state") != "running":
+                    break
+            if job.get("skill") == "look_around":
+                return
+        job = await ego.explore(wait_s=1800.0)
+        for _ in range(12):
+            if not isinstance(job, dict) or job.get("state") != "running":
+                break
+            job = await ego.job(job["id"], 300.0)
+
+    def room(objects, me):
+        walls = [obj for obj in objects if obj.get("category") == "wall" and obj.get("position")]
+        pts = [obj["position"][:2] for obj in (walls if len(walls) >= 2 else objects) if obj.get("position")]
+        pts.append([me["x"], me["y"]])
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return min(xs), max(xs), min(ys), max(ys)
+
+    def stops(snapshot, visited):
+        me = snapshot["self"]
+        x0, x1, y0, y1 = room(snapshot["objects"], me)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        hx, hy = (x1 - x0) / 2, (y1 - y0) / 2
+        pts = [(cx, cy)] + [(cx + sx * 0.5 * hx, cy + sy * 0.5 * hy) for sx in (-1, 1) for sy in (-1, 1)]
+        pts = [p for p in pts if all(math.dist(p, v) > 1.2 for v in visited)]
+        out, here = [], (me["x"], me["y"])
+        while pts:
+            nxt = min(pts, key=lambda p: math.dist(p, here))
+            out.append(nxt)
+            pts.remove(nxt)
+            here = nxt
+        return out
+
+    async def go(x, y, yaw):
+        for dx, dy in ((0.0, 0.0), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4)):
+            receipt = await ego.predict("navigate", x=x + dx, y=y + dy, yaw=yaw)
+            if not receipt.get("withinRiskLimit"):
+                continue
+            try:
+                job = await ego.run(receipt, wait_s=600.0)
+                for _ in range(6):
+                    if job.get("state") != "running":
+                        break
+                    job = await ego.job(job["id"], 300.0)
+            except SkillError as exc:
+                ego.log(f"survey navigate refused: {str(exc)[:120]}")
+                continue
+            if job.get("state") == "succeeded":
+                return True
+        return False
+
+    async def pause(seconds):
+        try:
+            await ego.sleep(seconds)
+        except Exception as exc:  # noqa: BLE001 - advisory wait
+            ego.log(f"sleep {seconds} s cut short: {str(exc)[:100]}")
+
+    async def fresh():
+        try:
+            await ego.observe()
+        except Exception as exc:  # noqa: BLE001 - the latest keyframe still refreshed Ego
+            ego.log(f"observe skipped: {str(exc)[:100]}")
+
+    async def standalone(target, distance):
+        snapshot = await ego.summary()
+        obj = resolve_selector(snapshot, {"id": target})["selected"]
+        if obj is None or _object_xy(obj) is None:
+            raise SkillError(f"view_object: {target} has no current Ego map position")
+        size = _object_extent(obj)
+        if size and min(size[:2]) >= 0.4:
+            distance = max(distance, 0.55 + min(size[:2]) / 2)
+        me = snapshot["self"]
+        tx, ty = obj["position"][:2]
+        base = math.atan2(me["y"] - ty, me["x"] - tx)
+        last = None
+        for scale in (1.0, 1.25):
+            for off in (0.0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4):
+                ang = base + off
+                x, y = tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)
+                receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
+                last = receipt
+                if not receipt.get("withinRiskLimit"):
+                    continue
+                try:
+                    job = await ego.run(receipt, wait_s=600.0)
+                    for _ in range(6):
+                        if job.get("state") != "running":
+                            break
+                        job = await ego.job(job["id"], 300.0)
+                except SkillError as exc:
+                    ego.log(f"view_object: navigate refused: {str(exc)[:120]}")
+                    continue
+                if job.get("state") != "succeeded":
+                    ego.log(f"view_object: navigate {job.get('state')}: {str(job.get('message'))[:120]}")
+                    continue
+                await pause(1.5)
+                await fresh()
+                return
+        issues = (last or {}).get("issues", [])[:2]
+        ego.log(f"view_object: no reachable viewpoint of {target}: {issues}")
+        await fresh()
+
+    async def closer(support_id):
+        try:
+            await ego.call("view_object", target={"id": support_id}, distance_m=1.1, scan="approach")
+        except SkillError as exc:
+            if "unknown skill" not in str(exc):
+                raise
+            await standalone(support_id, 1.1)
+
+    if prelude:
+        await look_around()
+        flags["explored"] = True
+        summary = None
+    if summary is None:
+        summary = await ego.summary()
+    matches, support = snap(summary)
+    if not survey or not search_needed(summary):
+        return summary, matches, support, flags
+    if not flags["explored"]:
+        ego.log("no current match, looking around")
+        await look_around()
+        flags["explored"] = True
+        summary = await ego.summary()
+        matches, support = snap(summary)
+    if room_needed(summary):
+        me = summary["self"]
+        for x, y in stops(summary, [(me["x"], me["y"])])[:4]:
+            if not room_needed(summary):
+                break
+            ego.log(f"no match here, surveying from ({x:.2f}, {y:.2f})")
+            if not await go(x, y, math.atan2(y - me["y"], x - me["x"])):
+                continue
+            await look_around()
+            flags["surveyed"] = True
+            summary = await ego.summary()
+            matches, support = snap(summary)
+    viewed = set()
+    for _ in range(8):
+        pending = search_needed(summary)
+        if not pending:
+            break
+        target = None
+        for sel in pending:
+            if "on" not in sel:
+                continue
+            _matched, sup = snap_one(summary, sel)
+            if sup is None:
+                continue
+            for cand in sup["candidates"]:
+                if cand.get("id") not in viewed and cand.get("position"):
+                    target = cand["id"]
+                    break
+            if target is not None:
+                break
+        if target is None:
+            break
+        viewed.add(target)
+        ego.log(f"looking closer at {target}")
+        await closer(target)
+        flags["looked"] = True
+        summary = await ego.summary()
+        matches, support = snap(summary)
+    return summary, matches, support, flags
+
+
+def _measured_order(entries):
+    """One fact line: each piece's measured base area at its fresh along-position."""
+    parts = []
+    for item in entries:
+        name = " ".join(str(part) for part in (item.get("category"), item.get("color")) if part)
+        parts.append(f"{name} {item.get('area')} at {item.get('along')}")
+    return "; ".join(parts)
+
+
+async def run(ego, params):
+    params = parameter_fields(
+        params, "params", required=("items", "support"),
+        optional=("labels", "order", "expect", "gap"),
+    )
+    order = _parameter_choice(params.get("order", "area"), "order", ("area", "given"))
+    gap = _parameter_number(params["gap"], "gap", minimum=0) if "gap" in params else 0.05
+    expect = params["expect"] if "expect" in params else 0
+    if type(expect) is not int or expect < 0:
+        raise SkillError("expect: expected a non-negative integer")
+    categories, only_ids, excluded = _survey(params.get("items"), params.get("labels"))
+    summary = await ego.summary()
+    categories = _named_categories(summary, only_ids, categories)
+    support_category, support_id, blocked = await _one_support(ego, summary, params["support"], "support")
+    if blocked is not None:
+        return blocked
+    if support_category is None and support_id is None:
+        raise SkillError("support: expected a selector that matches a support")
+    outcome = await arrange_containers(ego, {
+        "support_category": support_category,
+        "support_id": support_id,
+        "categories": categories,
+        "gap_m": gap,
+        "expect_n": expect,
+        "order_mode": order,
+        "only_ids": only_ids,
+        "exclude_ids": excluded,
+    })
+    ordered = bool(outcome.get("ordered"))
+    row = outcome.get("order") or []
+    planned_ids = [item["id"] for item in (outcome.get("planned") or []) if item.get("id")]
+    row_ids = [item["id"] for item in row if item.get("id")]
+    missing_categories = [item for item in (outcome.get("missing_categories") or []) if isinstance(item, str)]
+    short = expect > 0 and len(row) < expect
+    if short:
+        status = "partial"
+        remaining = missing_categories
+    else:
+        status = "complete" if ordered else "partial"
+        remaining = [] if status == "complete" else (planned_ids or row_ids)
+    measured = _measured_order(row)
+    if status == "complete":
+        if order == "given":
+            detail = f"Measured order along the row: {measured}."
+        else:
+            detail = f"Measured order by base area, small to large: {measured}."
+        message = f"The requested row is in place. {detail}"
+        facts = [make_fact(detail.rstrip("."), "observed", {"method": "extent"})]
+    elif short:
+        named = ", ".join(missing_categories) if missing_categories else "a requested category"
+        message = f"The row has fewer measured pieces than requested. Missing: {named}."
+        facts = []
+    else:
+        message = "Some pieces are still out of the requested order."
+        facts = []
+    return make_result(status, message, facts=facts, remaining=remaining, held_after=await _held(ego))
+
+
+def _survey(items, labels):
+    """Categories and ids for one row."""
+    categories, ids, excluded = _items(items, "items")
+    if labels is not None:
+        categories = categories or _parameter_strings(labels, "labels")
+    if not categories and not ids:
+        raise SkillError("labels: expected category names when items do not name categories")
+    return tuple(categories), ids, excluded
+
+
+def _named_categories(summary, ids, categories):
+    """Read categories from the named tracks when a row was given only ids."""
+    if categories or not ids:
+        return categories
+    found = []
+    for oid in ids:
+        obj = next((o for o in summary.get("objects") or [] if o.get("id") == oid), None)
+        cat = (obj or {}).get("category")
+        if isinstance(cat, str) and cat not in found:
+            found.append(cat)
+    if not found:
+        raise SkillError("labels: expected category names when items do not name categories")
+    return tuple(found)
+
+
+def _token(text, path):
+    """Row."""
+    text = _parameter_text(text, path)
+    if _track_id(text):
+        return "id", text
+    return "category", text
+
+
+def _items(value, path):
+    """Normalize one row's item list."""
+    if value is None:
+        return [], None, []
+    if isinstance(value, str):
+        kind, text = _token(value, path)
+        if kind == "id":
+            return [], [text], []
+        return [text], None, []
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        categories, ids = [], []
+        for index, item in enumerate(value):
+            kind, text = _token(item, f"{path}[{index}]")
+            if kind == "id":
+                ids.append(text)
+            else:
+                categories.append(text)
+        return categories, (ids or None), []
+    if not isinstance(value, (list, dict)):
+        raise SkillError(f"{path}: expected a selector or a list")
+    selectors = value if isinstance(value, list) else [value]
+    categories, ids, excluded = [], [], []
+    for index, item in enumerate(selectors):
+        item_path = f"{path}[{index}]" if isinstance(value, list) else path
+        if isinstance(item, str):
+            kind, text = _token(item, item_path)
+            if kind == "id":
+                ids.append(text)
+            else:
+                categories.append(text)
+            continue
+        selector = validate_selector(item, item_path)
+        excluded.extend(selector.get("exclude") or ())
+        if "id" in selector:
+            ids.append(selector["id"])
+        found = selector.get("category")
+        if isinstance(found, str):
+            categories.append(found)
+        elif isinstance(found, list):
+            categories.extend(found)
+    return categories, (ids or None), excluded
+
+
+async def _one_support(ego, summary, value, path):
+    """Resolve the support under one row."""
+    selector = validate_selector(_coerce_selector(value), path)
+    summary, resolved = await _refresh_if_empty(ego, summary, selector)
+    categories = selector.get("category")
+    single = categories if isinstance(categories, str) else categories[0] if isinstance(categories, list) and len(categories) == 1 else None
+    if isinstance(categories, list) and len(categories) != 1 and "id" not in selector:
+        if len(resolved["candidates"]) == 1:
+            return None, resolved["candidates"][0]["id"], None
+        if not resolved["candidates"]:
+            return None, None, _unknown(summary)
+        return None, None, _ambiguous(summary, resolved, path)
+    if len(resolved["candidates"]) > 1 and resolved["selected"] is None:
+        return None, None, _ambiguous(summary, resolved, path)
+    if not resolved["candidates"] and resolved["selected"] is None:
+        return None, None, _unknown(summary)
+    qualified = any(key in selector for key in ("exclude", "on", "near", "order_by"))
+    if qualified or "id" in selector:
+        chosen = resolved["selected"]
+        if chosen is None and len(resolved["candidates"]) == 1:
+            chosen = resolved["candidates"][0]
+        if chosen is not None:
+            return None, chosen["id"], None
+    if single is not None:
+        return single, None, None
+    if "id" in selector:
+        return None, selector["id"], None
+    if resolved["selected"] is not None:
+        return None, resolved["selected"]["id"], None
+    return None, None, _unknown(summary)
+
+
+def _match_note(row):
+    """Row."""
+    extent = row.get("extentM") or row.get("sizeM")
+    position = row.get("position") or [None, None]
+    x = position[0] if isinstance(position, (list, tuple)) and position else None
+    y = position[1] if isinstance(position, (list, tuple)) and len(position) > 1 else None
+    return f"{row.get('id')} extent {extent} map {x},{y}"
+
+
+def _ambiguous(summary, resolved, path):
+    """Ambiguous support for one row."""
+    notes = "; ".join(_match_note(row) for row in resolved["candidates"])
+    return make_result(
+        "ambiguous", f"{path}: several tracks match and none was selected: {notes}",
+        candidates=resolved["candidates"], held_after=_held_value(summary),
+    )
+
+
+def _unknown(summary):
+    """Row."""
+    return make_result(
+        "unknown", "No matching track after one survey.",
+        held_after=_held_value(summary),
+    )
+
+
+def _held_value(summary):
+    """Held id after a row, or unknown."""
+    holding = (summary.get("self") or {}).get("holding")
+    return holding if isinstance(holding, str) and holding.strip() else "unknown"
+
+
+async def _held(ego):
+    """Read the held id after a row."""
+    return _held_value(await ego.summary())

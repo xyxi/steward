@@ -1,0 +1,38 @@
+{
+  "schema": "toy-kit-parts-and-mating-groups",
+  "units": "category and hole group identifiers",
+  "status": "mirror",
+  "note": "This declaration is the single source for these literals, and skills do not read it at runtime.",
+  "data": {
+    "KITS": {
+      "airplane": [
+        "airplane_fuselage",
+        [
+          "airplane_wing",
+          "airplane_landing_gear"
+        ]
+      ],
+      "car": [
+        "car_body",
+        [
+          "car_wheel"
+        ]
+      ]
+    },
+    "HOLE_GROUP": {
+      "airplane_wing": "wing",
+      "airplane_landing_gear": "gear"
+    }
+  },
+  "used_by": {
+    "inspect_toy_kit": [
+      "KITS"
+    ],
+    "fasten_toy_part": [
+      "HOLE_GROUP"
+    ]
+  },
+  "style": {
+    "KITS": "one-per-line"
+  }
+}

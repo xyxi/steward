@@ -1,0 +1,203 @@
+{
+  "note": "Catalogue of the general skill library. The layer field is the catalogue role: core verb, family operation, or stage recipe. specificity describes applicability. The runtime card LAYER is separate and is read from the skill module. replaces names the deployed skills whose motion the entry keeps. The planned field, when present, is the roadmap target.",
+  "shared": "SHARED.json",
+  "skills": {
+    "locate_object": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "viewing",
+      "tasks": [
+        "chores",
+        "cobot-bowl-on-plate",
+        "cobot-carry-to-counter",
+        "cobot-nest-bowls",
+        "kitchen-cup",
+        "shuttle-cycle"
+      ],
+      "replaces": [
+        "locate_object"
+      ]
+    },
+    "view_object": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "viewing",
+      "tasks": [
+        "kitchen-cup",
+        "chores",
+        "shuttle-cycle",
+        "cobot-bowl-on-plate",
+        "cobot-carry-to-counter"
+      ],
+      "replaces": [
+        "look_closer",
+        "view_object"
+      ]
+    },
+    "pick_object": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [
+        "kitchen-cup",
+        "chores",
+        "shuttle-cycle",
+        "cobot-bowl-on-plate",
+        "cobot-carry-to-counter"
+      ],
+      "replaces": [
+        "pick_object"
+      ]
+    },
+    "place_held": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [
+        "kitchen-cup",
+        "chores",
+        "shuttle-cycle",
+        "cobot-bowl-on-plate",
+        "cobot-carry-to-counter"
+      ],
+      "replaces": [
+        "put_down_held",
+        "set_down_held",
+        "park_driver"
+      ]
+    },
+    "transfer_object": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [
+        "kitchen-cup",
+        "chores",
+        "shuttle-cycle",
+        "cobot-bowl-on-plate",
+        "cobot-carry-to-counter",
+        "cobot-nest-bowls"
+      ],
+      "replaces": [
+        "carry_to_surface",
+        "deliver_to_surface",
+        "move_object",
+        "set_on_object",
+        "shuttle_step",
+        "shuttle_rotation"
+      ]
+    },
+    "arrange_row": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "placement",
+      "tasks": [
+        "chores"
+      ],
+      "replaces": [
+        "arrange_row_by_size"
+      ]
+    },
+    "nest_objects": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "placement",
+      "tasks": [
+        "chores",
+        "cobot-nest-bowls"
+      ],
+      "replaces": [
+        "nest_and_set_on",
+        "stack_bowls"
+      ]
+    },
+    "exchange_contents": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "placement",
+      "tasks": [
+        "chores"
+      ],
+      "replaces": [
+        "swap_drawer_contents"
+      ]
+    },
+    "inspect_interfaces": {
+      "layer": "family",
+      "specificity": "general",
+      "family": "fastening",
+      "tasks": [
+        "screw-board",
+        "cobot-drive-screws",
+        "toy-assembly"
+      ],
+      "replaces": [
+        "board_hole_anchors",
+        "name_screw_parts",
+        "inspect_toy_kit"
+      ]
+    },
+    "grasp_tool": {
+      "layer": "family",
+      "specificity": "general",
+      "family": "fastening",
+      "tasks": [
+        "screw-board",
+        "cobot-drive-screws",
+        "toy-assembly"
+      ],
+      "replaces": [
+        "take_driver",
+        "take_screwdriver"
+      ]
+    },
+    "fasten_joint": {
+      "layer": "family",
+      "specificity": "general",
+      "family": "fastening",
+      "tasks": [
+        "screw-board",
+        "cobot-drive-screws",
+        "toy-assembly"
+      ],
+      "replaces": [
+        "fasten_board_screws",
+        "cobot_fasten_screws",
+        "insert_screw_in_hole",
+        "cobot_insert_screw",
+        "drive_screw_in_hole",
+        "cobot_drive_screw",
+        "drive_toy_screws"
+      ]
+    },
+    "attach_part": {
+      "layer": "family",
+      "specificity": "general",
+      "family": "assembly",
+      "tasks": [
+        "toy-assembly"
+      ],
+      "planned": "attach_part",
+      "replaces": [
+        "fasten_toy_part",
+        "mount_toy_wheel",
+        "assemble_toy_airplane",
+        "assemble_toy_car",
+        "assemble_toy_kits"
+      ]
+    },
+    "orient_for_access": {
+      "layer": "family",
+      "specificity": "general",
+      "family": "assembly",
+      "tasks": [
+        "toy-assembly"
+      ],
+      "planned": "orient_for_access",
+      "replaces": [
+        "flip_toy_assembly",
+        "lay_belly_up_at_edge"
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{"stages": [{"name": "three-moves", "calls": [
+  {"tool": "skill_call", "args": {"name": "transfer_object", "params": {
+    "fit": "given",
+    "attempts": 3,
+    "relation": "on",
+    "transfers": [
+      {"object": {"category": ["bowl"], "on": {"category": ["cabinet"]}},
+       "destination": {"category": ["sideboard"], "order_by": "nearest"}},
+      {"object": {"category": ["cup"], "on": {"category": ["table"]}},
+       "destination": {"category": ["cabinet"], "order_by": "nearest"}},
+      {"object": {"category": ["bowl"], "on": {"category": ["sideboard"]}},
+       "destination": {"category": ["table"], "order_by": "nearest"}}
+    ]
+  }}}]}]}

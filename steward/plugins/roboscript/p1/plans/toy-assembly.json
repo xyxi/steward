@@ -1,0 +1,124 @@
+{
+  "stages": [
+    {
+      "name": "assembled",
+      "calls": [
+        {
+          "tool": "skill_call",
+          "args": {
+            "name": "attach_part",
+            "params": {
+              "strict": false,
+              "workpiece": {"category": "airplane_fuselage"},
+              "support": {"category": "table"},
+              "tool": {"category": "electric_screwdriver"},
+              "fastener": {"category": "toy_screw"},
+              "manual": {
+                "kind": "manual",
+                "id": "airplane-kit",
+                "revision": "1",
+                "issuer": "kit",
+                "units": "SI",
+                "frame": "world",
+                "payload": {
+                  "survey": "airplane",
+                  "sequence": "members",
+                  "workpiece": "airplane_fuselage",
+                  "part_a": "airplane_wing",
+                  "part_b": "airplane_landing_gear",
+                  "prefix_a": "wing",
+                  "prefix_b": "gear",
+                  "site_prefix": "wing",
+                  "fastener": "toy_screw",
+                  "support": "table",
+                  "tool": "electric_screwdriver",
+                  "avoid": ["car_body", "airplane_fuselage", "toy_airplane"],
+                  "berth": ["car_body", "airplane_fuselage", "airplane_wing"],
+                  "pool_support": true,
+                  "marker": "primary",
+                  "marker_offset_m": 0.02,
+                  "marker_band_m": 0.04,
+                  "marker_min_cells": 3,
+                  "access_group": "gear",
+                  "swatches": [
+                    {"name": "primary", "floor": 1.0, "tests": [
+                      {"index": 0, "op": "gt", "scale": 0.6, "against": "peak"},
+                      {"index": 1, "op": "lt", "scale": 0.55, "against": "channel", "other": 0},
+                      {"index": 2, "op": "lt", "scale": 0.55, "against": "channel", "other": 0}]},
+                    {"name": "secondary", "floor": 1.0, "tests": [
+                      {"index": 0, "op": "gt", "scale": 0.6, "against": "peak"},
+                      {"index": 1, "op": "gt", "scale": 0.6, "against": "channel", "other": 0},
+                      {"index": 2, "op": "lt", "scale": 0.45, "against": "min", "a": 0, "b": 1}]}
+                  ],
+                  "steps": [
+                    {"method": "fastener", "part": {"category": "airplane_wing"}, "site": {"group": "wing"}},
+                    {"method": "access", "target": {"posture": "edge", "site_prefix": "gear"}},
+                    {"method": "fastener", "part": {"category": "airplane_landing_gear"}, "site": {"group": "gear"}},
+                    {"method": "access", "target": {"posture": "turn", "site_prefix": "wing"}}
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "tool": "skill_call",
+          "args": {
+            "name": "attach_part",
+            "params": {
+              "workpiece": {"category": "car_body"},
+              "part": {"category": "car_wheel"},
+              "support": {"category": "table"},
+              "tool": {"category": "electric_screwdriver"},
+              "fastener": {"category": "toy_screw"},
+              "secondSide": "relay",
+              "finalRepair": 1,
+              "repairBeforeT": 1000,
+              "standUpByT": 1500,
+              "manual": {
+                "kind": "manual",
+                "id": "car-kit",
+                "revision": "1",
+                "issuer": "kit",
+                "units": "SI",
+                "frame": "world",
+                "payload": {
+                  "survey": "car",
+                  "sequence": "cycle",
+                  "workpiece": "car_body",
+                  "part": "car_wheel",
+                  "site_prefix": "wheel",
+                  "fastener": "toy_screw",
+                  "support": "table",
+                  "tool": "electric_screwdriver",
+                  "berth": ["car_body", "airplane_fuselage", "airplane_wing"],
+                  "pool_support": false,
+                  "marker": "primary",
+                  "marker_offset_m": 0.02,
+                  "marker_band_m": 0.04,
+                  "marker_min_cells": 3,
+                  "access_group": "wheel",
+                  "sides": 2,
+                  "sites": ["wheel_0", "wheel_1", "wheel_2", "wheel_3"],
+                  "swatches": [
+                    {"name": "primary", "floor": 1.0, "tests": [
+                      {"index": 0, "op": "gt", "scale": 0.6, "against": "peak"},
+                      {"index": 1, "op": "lt", "scale": 0.55, "against": "channel", "other": 0},
+                      {"index": 2, "op": "lt", "scale": 0.55, "against": "channel", "other": 0}]},
+                    {"name": "secondary", "floor": 1.0, "tests": [
+                      {"index": 0, "op": "gt", "scale": 0.6, "against": "peak"},
+                      {"index": 1, "op": "gt", "scale": 0.6, "against": "channel", "other": 0},
+                      {"index": 2, "op": "lt", "scale": 0.45, "against": "min", "a": 0, "b": 1}]}
+                  ],
+                  "steps": [
+                    {"method": "seat", "part": {"category": "car_wheel"}, "site": {"group": "wheel"}}
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
