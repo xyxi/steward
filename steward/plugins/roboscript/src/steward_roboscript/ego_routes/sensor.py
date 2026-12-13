@@ -36,7 +36,25 @@ def head_frame(runtime):
     return Binary(buf.getvalue(), "application/octet-stream")
 
 
+def _identity_prefix(server) -> str | None:
+    """Return ``/instance/<id>`` if this Ego server advertises an upstream EgoIdentity."""
+    handler = server.routes.get(("GET", "/ego/identity"))
+    if handler is None:
+        return None
+    info = handler({}, {})
+    instance = info.get("instance") if isinstance(info, dict) else None
+    if not isinstance(instance, str) or not instance or "/" in instance:
+        raise RuntimeError(f"steward-roboscript: invalid GET /ego/identity payload: {info!r}")
+    return f"/instance/{instance}"
+
+
 def install(server, runtime):
     """Install the sensor and scoped dispatch routes on this Ego server only."""
     install_dispatch(server, runtime)
     server.routes[RGBD] = guarded(runtime, RGBD, lambda query, body: head_frame(runtime))
+    prefix = _identity_prefix(server)
+    if prefix:
+        from .dispatch import CANCEL, DISPATCH
+
+        for method, path in (DISPATCH, CANCEL, RGBD):
+            server.routes[(method, f"{prefix}{path}")] = server.routes[(method, path)]

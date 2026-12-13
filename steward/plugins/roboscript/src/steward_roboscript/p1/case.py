@@ -78,18 +78,12 @@ def run_case(task_id: str, variant: int, seed: int, plan: Path | None, skills: l
             verdict["perception_hz"] = hz = _perception_hz(phase, task)
             ego_url = _start_ego_process(stack, host, host.robot_servers[task.robot].url, task.body, phase, out, hz)
         else:
-            link = RobotLink(host.robot_servers[task.robot].url)
-            if task.body == "steward-bot":
-                runtime = EgoRuntime(link, steward_bot().to_dict(), segmenter=segmenter)
-            else:  # another registered body, wired as `steward ego --body <id>` wires it
-                from steward.ego.bodies import body_arm, robot_model, runtime_config
+            from .ego_proc import make_runtime_with_identity
 
-                model = robot_model(task.body)
-                runtime = EgoRuntime(link, model, runtime_config(task.body), segmenter=segmenter,
-                                     arm=body_arm(task.body, model))
+            runtime, identity = make_runtime_with_identity(host.robot_servers[task.robot].url, task.body, segmenter)
             runtime.start()
             stack.callback(runtime.stop)
-            api = ego_api(runtime)
+            api = ego_api(runtime, robot_identity=identity) if identity is not None else ego_api(runtime)
             install(api, runtime)
             api.start()
             stack.callback(api.stop)

@@ -6,14 +6,18 @@ def transport_view_fields():
 
 
 def transport_pick_fields():
-    return ("object", "protected", "attempts", "support")
+    return (
+        "object", "protected", "attempts", "support", "clear_of", "keep_contents",
+        "approach_yaw_deg", "approach_yaw_rad", "approach_tol_deg",
+    )
 
 
 def transport_place_fields():
     return (
-        "support", "supports", "settle", "placement", "at", "heading", "constraints", "edge_keep", "keep_out",
-        "avoid", "keep_away", "held_roll", "roll", "held_standing", "quarter", "allow_floor", "berth",
-        "fallback", "plan_only", "prefer",
+        "support", "supports", "settle", "placement", "at", "offset", "yaw_rad", "yaw_deg",
+        "face_toward", "feature_axis", "feature_axis_deg", "heading",
+        "constraints", "edge_keep", "keep_out", "avoid", "keep_away", "held_roll", "roll", "flip",
+        "held_standing", "quarter", "allow_floor", "berth", "fallback", "plan_only", "prefer",
     )
 
 
@@ -21,7 +25,10 @@ def transport_transfer_fields():
     return (
         "transfers", "object", "destination", "source", "relation", "placement", "fit", "attempts", "constraints",
         "fallback", "retain", "retain_support", "hint", "on_hint", "exclude", "alternates", "spot", "offset",
-        "clearance", "square", "edge_keep", "look_first",
+        "clearance", "square", "edge_keep", "look_first", "yaw_rad", "yaw_deg",
+        "face_toward", "feature_axis", "feature_axis_deg",
+        "approach_yaw_deg", "approach_yaw_rad", "approach_tol_deg",
+        "keep_held_on_failure", "keep_contents",
     )
 
 
@@ -72,7 +79,42 @@ def transport_optional_number(data, key, path):
 def transport_point_list(value, path):
     if not isinstance(value, list):
         raise SkillError(f"{path}: expected a list of [x, y]")
+    if len(value) == 2 and all(_finite_number(item) for item in value):
+        return [_parameter_xy(value, path)]
     return [_parameter_xy(item, f"{path}[{index}]") for index, item in enumerate(value)]
+
+
+def transport_normalize_pose(value, path, default_support=None):
+    """Normalize shorthand placement values ('centre'/'centered'/'centred'/'free', inferred frame/support) before validate_pose."""
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in ("centre", "center", "centred", "centered"):
+            raw = {"mode": "centre"}
+        elif key == "free":
+            raw = {"mode": "free"}
+        else:
+            raw = transport_load_object(value, path)
+    else:
+        raw = value
+    if not isinstance(raw, dict):
+        return validate_pose(raw, path)
+    pose = dict(raw)
+    if pose.get("mode") in ("center", "centred", "centered"):
+        pose["mode"] = "centre"
+    if "mode" not in pose:
+        if "offset" in pose:
+            pose["mode"] = "offset"
+        elif "xy" in pose:
+            pose["mode"] = "xy"
+        elif "of" in pose:
+            pose["mode"] = "relative"
+    mode = pose.get("mode")
+    if "frame" not in pose and mode in ("free", "centre", "offset", "xy", "relative"):
+        pose["frame"] = {"free": "map", "centre": "support", "offset": "support",
+                         "xy": "map", "relative": "object"}[mode]
+    if mode in ("centre", "offset") and "support" not in pose and default_support is not None:
+        pose["support"] = default_support
+    return validate_pose(pose, path)
 
 
 def transport_circles(value, path):
@@ -118,6 +160,53 @@ def transport_retain_spec(value, path):
     return spec
 
 
+def transport_parse_face_toward(raw, path):
+    """Parse face_toward + feature_axis/feature_axis_deg into (anchor, axis_rad)."""
+    if raw.get("face_toward") is None:
+        if raw.get("feature_axis") is not None or raw.get("feature_axis_deg") is not None:
+            raise SkillError(f"{path}: feature_axis/feature_axis_deg requires face_toward")
+        return None, math.pi / 2.0
+    if raw.get("yaw_rad") is not None or raw.get("yaw_deg") is not None:
+        raise SkillError(f"{path}: pass face_toward or yaw_deg/yaw_rad, not both")
+    if raw.get("feature_axis") is not None and raw.get("feature_axis_deg") is not None:
+        raise SkillError(f"{path}: pass feature_axis or feature_axis_deg, not both")
+    ft = raw["face_toward"]
+    if isinstance(ft, str):
+        ft = transport_load_object(ft, f"{path}.face_toward")
+    if isinstance(ft, dict) and ("xy" in ft or "frame" in ft):
+        anchor = _validate_point(ft, f"{path}.face_toward")
+    else:
+        anchor = transport_selector(ft, f"{path}.face_toward")
+    axis_map = {"+x": 0.0, "+y": math.pi / 2.0, "-x": math.pi, "-y": -math.pi / 2.0}
+    if raw.get("feature_axis_deg") is not None:
+        axis_rad = math.radians(_parameter_number(raw["feature_axis_deg"], f"{path}.feature_axis_deg"))
+    elif raw.get("feature_axis") is not None:
+        axis_key = _parameter_choice(raw["feature_axis"], f"{path}.feature_axis", ("+x", "+y", "-x", "-y"))
+        axis_rad = axis_map[axis_key]
+    else:
+        axis_rad = math.pi / 2.0
+    return anchor, axis_rad
+
+
+def transport_parse_approach_yaw(raw, path):
+    """Parse optional approach_yaw_deg/approach_yaw_rad and approach_tol_deg."""
+    has_deg = raw.get("approach_yaw_deg") is not None
+    has_rad = raw.get("approach_yaw_rad") is not None
+    if has_deg and has_rad:
+        raise SkillError(f"{path}: pass approach_yaw_deg or approach_yaw_rad, not both")
+    yaw = None
+    if has_deg:
+        yaw = math.radians(_parameter_number(raw["approach_yaw_deg"], f"{path}.approach_yaw_deg"))
+    elif has_rad:
+        yaw = _parameter_number(raw["approach_yaw_rad"], f"{path}.approach_yaw_rad")
+    if yaw is None and raw.get("approach_tol_deg") is not None:
+        raise SkillError(f"{path}: approach_tol_deg requires approach_yaw_deg or approach_yaw_rad")
+    tol_deg = 15.0 if raw.get("approach_tol_deg") is None else _parameter_number(
+        raw["approach_tol_deg"], f"{path}.approach_tol_deg", minimum=1.0, maximum=90.0,
+    )
+    return yaw, math.radians(tol_deg)
+
+
 def transport_transfer_item(value, path, inherited):
     if isinstance(value, str):
         value = transport_load_object(value, path)
@@ -140,7 +229,7 @@ def transport_transfer_item(value, path, inherited):
     if "attempts" in raw:
         item["attempts"] = transport_attempts(raw["attempts"], f"{path}.attempts", 1)
     if "placement" in raw:
-        item["placement"] = validate_pose(raw["placement"], f"{path}.placement")
+        item["placement"] = transport_normalize_pose(raw["placement"], f"{path}.placement", item.get("destination"))
     if "constraints" in raw:
         item["constraints"] = validate_constraints(raw["constraints"], f"{path}.constraints")
         item["constraints_set"] = set(transport_load_object(raw["constraints"], f"{path}.constraints"))
@@ -170,6 +259,30 @@ def transport_transfer_item(value, path, inherited):
         item["edge_keep"] = _parameter_number(raw["edge_keep"], f"{path}.edge_keep", minimum=0)
     if "look_first" in raw:
         item["look_first"] = _parameter_choice(raw["look_first"], f"{path}.look_first", ("auto", "always", "never"))
+    if "yaw_rad" in raw and raw["yaw_rad"] is not None:
+        item["yaw_rad"] = _parameter_number(raw["yaw_rad"], f"{path}.yaw_rad")
+    if "yaw_deg" in raw and raw["yaw_deg"] is not None:
+        if "yaw_rad" in raw and raw["yaw_rad"] is not None:
+            raise SkillError(f"{path}: pass yaw_deg or yaw_rad, not both")
+        item["yaw_rad"] = math.radians(_parameter_number(raw["yaw_deg"], f"{path}.yaw_deg"))
+    if raw.get("face_toward") is not None or raw.get("feature_axis") is not None or raw.get("feature_axis_deg") is not None:
+        ft_anchor, ft_axis = transport_parse_face_toward(raw, path)
+        if ft_anchor is not None:
+            item["face_toward"] = ft_anchor
+            item["feature_axis_rad"] = ft_axis
+    if raw.get("approach_yaw_deg") is not None or raw.get("approach_yaw_rad") is not None or raw.get("approach_tol_deg") is not None:
+        ayaw, atol = transport_parse_approach_yaw(raw, path)
+        if ayaw is not None:
+            item["approach_yaw_rad"] = ayaw
+        item["approach_tol_rad"] = atol
+    if "keep_held_on_failure" in raw and raw["keep_held_on_failure"] is not None:
+        if type(raw["keep_held_on_failure"]) is not bool:
+            raise SkillError(f"{path}.keep_held_on_failure: expected a boolean")
+        item["keep_held_on_failure"] = raw["keep_held_on_failure"]
+    if "keep_contents" in raw and raw["keep_contents"] is not None:
+        if type(raw["keep_contents"]) is not bool:
+            raise SkillError(f"{path}.keep_contents: expected a boolean")
+        item["keep_contents"] = raw["keep_contents"]
     item.setdefault("relation", "on")
     item.setdefault("fit", "given")
     if "attempts" not in item:
@@ -188,15 +301,23 @@ def transport_apply_pose(item):
         item["clearance"] = item["constraints"]["clearance_m"]
     if "edge_clearance_m" in constraints and "edge_keep" not in item:
         item["edge_keep"] = item["constraints"]["edge_clearance_m"]
+    if item.get("offset") is not None or item.get("spot") is not None or item.get("fit") == "centred":
+        item["strict_offset"] = True
     pose = item.get("placement")
     if not pose:
         return item
     if pose["mode"] == "offset":
         item["offset"] = list(pose["offset"])
+        item["strict_offset"] = True
     elif pose["mode"] == "xy":
         item["spot"] = list(pose["xy"])
+        item["strict_offset"] = True
     elif pose["mode"] == "centre":
         item["offset"] = [0.0, 0.0]
+        item["strict_offset"] = True
+    if "yaw_rad" in pose and "yaw_rad" not in item:
+        item["pose_yaw_rad"] = float(pose["yaw_rad"])
+        item["pose_yaw_mode"] = pose["mode"]
     return item
 
 
@@ -204,6 +325,10 @@ def transport_pending(items, start):
     pending = []
     for item in items[start:]:
         raw = {key: item[key] for key in transport_item_fields() if key in item}
+        if "face_toward" in item and "feature_axis_rad" in item and "feature_axis" not in raw and "feature_axis_deg" not in raw:
+            raw["feature_axis_deg"] = round(math.degrees(float(item["feature_axis_rad"])), 4)
+        if "approach_yaw_rad" in item and "approach_tol_rad" in item and "approach_tol_deg" not in raw:
+            raw["approach_tol_deg"] = round(math.degrees(float(item["approach_tol_rad"])), 4)
         pending.append(raw)
     return pending
 
@@ -298,7 +423,14 @@ async def transport_pick_run(ego, params):
     if "protected" in data and data["protected"] is not None:
         protected = transport_selector_list(data["protected"] if not isinstance(data["protected"], str) else data["protected"],
                                             "params.protected")
+    clear_of = []
+    if "clear_of" in data and data["clear_of"] is not None:
+        clear_of = transport_selector_list(data["clear_of"], "params.clear_of")
     attempts = transport_attempts(data.get("attempts"), "params.attempts", 3)
+    keep_contents = bool(data.get("keep_contents"))
+    if "keep_contents" in data and data["keep_contents"] is not None and type(data["keep_contents"]) is not bool:
+        raise SkillError("params.keep_contents: expected a boolean")
+    approach_yaw, approach_tol_rad = transport_parse_approach_yaw(data, "params")
     support_selector = transport_selector(data["support"], "params.support") if data.get("support") else None
     done = False
     for index, selector in enumerate(selectors):
@@ -306,7 +438,12 @@ async def transport_pick_run(ego, params):
         summary, obj, missing = await transport_bind_id(ego, summary, selector)
         if missing is not None:
             return transport_finish_list(missing, selectors, index, done, raw=True)
-        if any(obj["id"] in {row["id"] for row in resolve_selector(summary, guard)["candidates"]} for guard in protected):
+        protected_ids = []
+        for guard in protected:
+            for row in resolve_selector(summary, guard)["candidates"]:
+                if row.get("id") and row["id"] not in protected_ids:
+                    protected_ids.append(row["id"])
+        if obj["id"] in protected_ids:
             blocked = make_result(
                 "blocked", "The selected track is protected.",
                 held_after=transport_held(summary), remaining=["choose an unprotected track"],
@@ -318,7 +455,25 @@ async def transport_pick_run(ego, params):
         elif obj.get("on"):
             support = next((row for row in summary["objects"] if row["id"] == obj["on"]), None)
         home = [float(obj["position"][0]), float(obj["position"][1])] if obj.get("position") else None
-        result = await transport_pick_direct(ego, summary, obj, attempts, support, home)
+        if clear_of and transport_held(summary) in (None, "unknown") and obj.get("position") and len(obj["position"]) >= 2:
+            tx, ty = float(obj["position"][0]), float(obj["position"][1])
+            hazards = []
+            for guard in clear_of:
+                for row in resolve_selector(summary, guard)["candidates"]:
+                    if row["id"] != obj["id"] and row.get("position") and len(row["position"]) >= 2:
+                        hazards.append((float(row["position"][0]), float(row["position"][1])))
+            if hazards:
+                hx, hy = min(hazards, key=lambda p: math.hypot(p[0] - tx, p[1] - ty))
+                away = math.atan2(ty - hy, tx - hx)
+                await transport_view_approach(ego, summary, obj, 0.85, side=away, absolute=True)
+                summary = await ego.summary()
+                refreshed = resolve_selector(summary, {"id": obj["id"]})["selected"]
+                if refreshed is not None:
+                    obj = refreshed
+        result = await transport_pick_direct(
+            ego, summary, obj, attempts, support, home, protected_ids=protected_ids, keep_contents=keep_contents,
+            approach_yaw=approach_yaw, approach_tol_rad=approach_tol_rad,
+        )
         if result.get("status") != "complete":
             return transport_finish_list(result, selectors, index, done, raw=True)
         done = True
@@ -333,6 +488,8 @@ async def transport_place_run(ego, params):
     settle = _parameter_choice(data.get("settle") or "reach", "params.settle", ("reach", "edge", "spread"))
     heading = _parameter_choice(data.get("heading") or "keep", "params.heading", ("keep", "support_edge", "along_edge"))
     plan_only = bool(data.get("plan_only"))
+    if plan_only and settle == "spread":
+        raise SkillError("params.plan_only: not supported when settle is 'spread'")
     if settle != "spread" and "support" not in data:
         raise SkillError("params: missing support")
     if settle == "spread" and "support" not in data and "supports" not in data:
@@ -346,20 +503,39 @@ async def transport_place_run(ego, params):
                 return missing
             supports.append(row)
     support = None
+    support_sel = None
     if "support" in data:
-        summary, support, missing = await transport_bind_id(
-            ego, summary, transport_selector(data["support"], "params.support"),
-        )
+        support_sel = transport_selector(data["support"], "params.support")
+        summary, support, missing = await transport_bind_id(ego, summary, support_sel)
         if missing is not None:
             return missing
         if support["id"] not in {row["id"] for row in supports}:
             supports.insert(0, support)
     at = _parameter_xy(data["at"], "params.at") if data.get("at") is not None else None
+    if data.get("offset") is not None and support is not None:
+        dx, dy = _parameter_xy(data["offset"], "params.offset")
+        support_yaw = math.radians(support.get("yawDeg") or 0.0)
+        c, s = math.cos(support_yaw), math.sin(support_yaw)
+        origin = support["position"]
+        at = [origin[0] + c * dx - s * dy, origin[1] + s * dx + c * dy]
     release_yaw = None
+    strict_yaw = False
+    if data.get("yaw_rad") is not None and data.get("yaw_deg") is not None:
+        raise SkillError("params: pass yaw_rad or yaw_deg, not both")
+    if data.get("yaw_rad") is not None:
+        release_yaw = _parameter_number(data["yaw_rad"], "params.yaw_rad")
+    elif data.get("yaw_deg") is not None:
+        release_yaw = math.radians(_parameter_number(data["yaw_deg"], "params.yaw_deg"))
+    ft_anchor, ft_axis = transport_parse_face_toward(data, "params")
+    if ft_anchor is not None and (settle != "reach" or heading != "keep"):
+        raise SkillError("params.face_toward: only supported when settle is 'reach' and heading is 'keep'")
     if data.get("placement") is not None:
-        pose = validate_pose(data["placement"], "params.placement")
+        pose = transport_normalize_pose(data["placement"], "params.placement", support_sel)
         if pose["mode"] == "xy":
             at = list(pose["xy"])
+        elif pose["mode"] == "centre" and support is not None:
+            origin = support["position"]
+            at = [float(origin[0]), float(origin[1])]
         elif pose["mode"] == "offset" and support is not None:
             support_yaw = math.radians(support.get("yawDeg") or 0.0)
             c, s = math.cos(support_yaw), math.sin(support_yaw)
@@ -381,8 +557,24 @@ async def transport_place_run(ego, params):
                 release_yaw = raw
             elif pose["mode"] in ("centre", "offset") and support is not None:
                 release_yaw = math.radians(support.get("yawDeg") or 0.0) + raw
+    if ft_anchor is not None:
+        place_xy = at if at is not None else (_object_xy(support) if support is not None else None)
+        release_yaw, face_err = transport_face_toward_yaw(summary, place_xy, ft_anchor, feature_axis_rad=ft_axis)
+        if face_err is not None:
+            return make_result(
+                "unknown", f"Could not resolve face_toward heading: {face_err}.",
+                held_after=transport_held(summary), remaining=["resolve face_toward target"],
+            )
+        strict_yaw = True
     edge_keep = transport_optional_number(data, "edge_keep", "params")
     roll = transport_optional_number(data, "roll", "params")
+    flip = bool(data.get("flip"))
+    if "flip" in data and data["flip"] is not None and type(data["flip"]) is not bool:
+        raise SkillError("params.flip: expected a boolean")
+    if flip and roll is not None:
+        raise SkillError("params: flip and roll cannot both be set")
+    if flip and settle != "reach":
+        raise SkillError("params.flip: only supported when settle is 'reach'")
     held_roll = 0.0 if "held_roll" not in data or data["held_roll"] is None else _parameter_number(
         data["held_roll"], "params.held_roll")
     keep_away = 0.1 if "keep_away" not in data or data["keep_away"] is None else _parameter_number(
@@ -443,9 +635,10 @@ async def transport_place_run(ego, params):
         )
     else:
         result = await transport_place_reach(
-            ego, summary, support, at=at, yaw=release_yaw, edge_keep=edge_keep, roll=roll, avoid=avoid,
+            ego, summary, support, at=at, yaw=release_yaw, edge_keep=edge_keep, roll=roll, flip=flip, avoid=avoid,
             keep_away=keep_away, keep_out=keep_out, use_edge_yaw=heading in ("support_edge", "along_edge"),
-            clearance=clearance, time_budget_s=budget, started_t=started_t, predict_limit=predict_limit,
+            long_edge=(heading == "along_edge"), clearance=clearance, time_budget_s=budget, started_t=started_t,
+            predict_limit=predict_limit, plan_only=plan_only, strict_yaw=strict_yaw,
         )
     if isinstance(result, dict) and result.get("status"):
         result = dict(result)

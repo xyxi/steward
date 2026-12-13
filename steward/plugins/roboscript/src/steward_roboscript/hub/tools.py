@@ -1,6 +1,7 @@
 """Expose Steward's Ego-only skills to the public RoboScript Hub."""
 import io
 import json
+import math
 import os
 import time
 from typing import Literal
@@ -19,14 +20,14 @@ from roboscript.contracts.errors import InfraError, ToolError
 from roboscript.contracts.receipt import ActionReceipt, ReceiptReason
 from roboscript.tools import Rationale, ToolContext, Toolset, tool
 
-PredictedSkill = Literal["navigate", "pick", "place", "open", "close", "pour", "insert_screw_into_hole",
-                         "drive_screw", "seat_screw", "assemble_onto", "fasten_onto", "flip_assembly",
-                         "regrasp_upright"]
+PredictedSkill = Literal["navigate", "pick", "place", "open", "close", "pour", "wipe",
+                         "insert_screw_into_hole", "drive_screw", "seat_screw", "assemble_onto",
+                         "fasten_onto", "flip_assembly", "regrasp_upright"]
 """The Ego skills this toolset predicts and dispatches: moving, taking, putting down, drawers,
-pouring, and the screw and assembly skills."""
+pouring, wiping, and the screw and assembly skills."""
 
 WAIT_S = {"navigate": 300.0, "pick": 600.0, "place": 600.0, "open": 600.0, "close": 600.0, "pour": 600.0,
-          "insert_screw_into_hole": 1200.0, "drive_screw": 1200.0, "seat_screw": 1800.0,
+          "wipe": 600.0, "insert_screw_into_hole": 1200.0, "drive_screw": 1200.0, "seat_screw": 1800.0,
           "assemble_onto": 3600.0, "fasten_onto": 5400.0, "flip_assembly": 1800.0, "regrasp_upright": 1200.0}
 """How long ``ego_execute`` waits for a dispatched job before it returns it still running."""
 DEFAULT_WAIT_S = 900.0
@@ -163,6 +164,12 @@ class StewardEgo(Toolset):
         return EgoResult(data=response.json())
 
     @tool(kind="pure", tier="D", render=render_data)
+    async def ego_state(self, ctx: ToolContext) -> EgoResult:
+        """Read the raw serialized Ego SceneState (entities, relations, layers, self)."""
+        response = await self.request("GET", "/ego/state")
+        return EgoResult(data=response.json())
+
+    @tool(kind="pure", tier="D", render=render_data)
     async def ego_query(self, ctx: ToolContext, category: str | None = None, near: str | None = None,
                         radius: float | None = None) -> EgoResult:
         """List Ego objects by category, optionally within radius metres of another Ego object."""
@@ -199,9 +206,13 @@ class StewardEgo(Toolset):
     async def ego_predict(self, ctx: ToolContext, skill: PredictedSkill,
                           target: str | None = None, on: str | None = None,
                           x: float | None = None, y: float | None = None, yaw: float | None = None,
-                          offset: list[float] | None = None, at: list[float] | None = None,
+                          offset: list[float] | None = None, endOffset: list[float] | None = None,
+                          at: list[float] | None = None,
                           flip: bool | None = None, roll: float | None = None,
-                          clearance: float | None = None, part: str | None = None, body: str | None = None,
+                          clearance: float | None = None, distance: float | None = None,
+                          arm: Literal["L", "R"] | None = None,
+                          method: Literal["simple", "contact"] | None = None,
+                          part: str | None = None, body: str | None = None,
                           screw: str | None = None, hole: str | None = None, heldHole: str | None = None,
                           alignTo: str | None = None, alignHoles: bool | None = None, drive: bool | None = None,
                           maxAttempts: int | None = None, turnOver: bool | None = None,
@@ -217,7 +228,13 @@ class StewardEgo(Toolset):
         edges, so a part may overhang the edge (needs the host's edgeKeep support). drive_screw:
         aimTip=true aims the stood driver's bit tip at the head (needs the host's aimTip support);
         aimTipDepth (metres, default 0.005) aims the tip that far into the head.
-        open / close: target, a drawer. pour: on, a surface; the held object must be pourable.
+        open / close: target, a drawer; optional distance (metres along the handle axis).
+        arm: ONLY for dual-arm robots; omit arm on single-arm robots.
+        pour: on, a surface; the held object must be pourable.
+        wipe: on, a table or counter, with axis-aligned offset [dx, dy] and endOffset [dx, dy]
+        (stroke length 0.06 to 0.26 m) while holding a cloth.
+        arm: optional 'L' or 'R' on a dual-arm body. method: optional 'simple' or 'contact'
+        for seat_screw / drive_screw / fasten_onto.
         insert_screw_into_hole: a held screw, on the part with holes, optional hole, maxAttempts.
         drive_screw: target, a seated screw, with the driver held. seat_screw: part, body, hole.
         assemble_onto: part, body, optional hole/heldHole (placement only). fasten_onto: part,
@@ -226,20 +243,28 @@ class StewardEgo(Toolset):
         Steward's native ego_predict description is the full manual. Run a receipt within risk
         limits with ego_execute; a receipt runs once and expires. An infeasible receipt lists
         blockers and parking spots."""
-        values = {"target": target, "on": on, "x": x, "y": y, "yaw": yaw, "offset": offset, "at": at,
-                  "flip": flip, "roll": roll, "clearance": clearance, "part": part, "body": body,
+        values = {"target": target, "on": on, "x": x, "y": y, "yaw": yaw, "offset": offset, "endOffset": endOffset,
+                  "at": at, "flip": flip, "roll": roll, "clearance": clearance, "distance": distance,
+                  "arm": arm, "method": method, "part": part, "body": body,
                   "screw": screw, "hole": hole, "heldHole": heldHole, "alignTo": alignTo,
                   "alignHoles": alignHoles, "drive": drive, "maxAttempts": maxAttempts, "turnOver": turnOver,
                   "edgeKeep": edgeKeep, "aimTip": aimTip, "aimTipDepth": aimTipDepth}
         if skill == "fasten_onto" and drive is None:
             values["drive"] = False
         params = {k: v for k, v in values.items() if v is not None}
+        if yaw is not None and (not math.isfinite(float(yaw)) or abs(float(yaw)) > 2.0 * math.pi + 1e-6):
+            raise ToolError(
+                f"yaw must be a finite angle in radians (within [-2*pi, 2*pi]), got {yaw}; "
+                "convert degrees with yaw * pi / 180 or call move_base with yaw_deg"
+            )
         if skill == "navigate" and (x is None or y is None):
             raise ToolError("navigate needs x and y")
         if skill in ("pick", "open", "close", "drive_screw", "regrasp_upright") and not target and not screw:
             raise ToolError(f"{skill} needs a target")
         if skill == "pour" and not on:
             raise ToolError("pour needs on")
+        if skill == "wipe" and (not on or offset is None or endOffset is None):
+            raise ToolError("wipe needs on, offset and endOffset")
         if skill == "place" and not on and at is None:
             raise ToolError("place needs on or at")
         prediction = (await self.request("POST", "/ego/predict", {"skill": skill, "params": params}, 60)).json()

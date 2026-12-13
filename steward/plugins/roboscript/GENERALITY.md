@@ -14,7 +14,7 @@ This plugin applies RoboScript's closed-loop P1 skill-builder (`p1/README.md`) t
 ## Generality by design
 
 - **Tier D isolation (`src/steward_roboscript/skills/check.py`).** Every skill is statically verified before load to see only `EgoApi` and caller `params`; World state, `w:` IDs, simulator internals, and host I/O are rejected.
-- **Consolidated general library (`skillset/`, 13 skills).** Autonomous RSI consolidation distilled all nine evaluation tasks into 13 reusable, scene-agnostic capabilities (`locate_object`, `view_object`, `pick_object`, `place_held`, `transfer_object`, `arrange_row`, `nest_objects`, `exchange_contents`, `inspect_interfaces`, `grasp_tool`, `fasten_joint`, `attach_part`, `orient_for_access`) following [STANDARD.md](skill_src/STANDARD.md) and [CONTRACT.md](skill_src/CONTRACT.md). Skill code holds no object names, categories, colors, shapes, counts, coordinates, layouts, or task names: targets, constraints, and job documents are supplied at call time, actions rely on live perception, claims carry evidence (`observed`, `inferred`, `commanded`), and ambiguous matches return candidates rather than guessing.
+- **Consolidated general library (`skillset/`, 21 skills).** Autonomous RSI consolidation distilled the evaluation tasks into 21 reusable, scene-agnostic capabilities (`locate_object`, `view_object`, `pick_object`, `place_held`, `transfer_object`, `arrange_row`, `nest_objects`, `exchange_contents`, `inspect_interfaces`, `grasp_tool`, `fasten_joint`, `attach_part`, `orient_for_access`, `move_base`, `set_opening`, `wipe_surface`, `tilt_held_container`, `survey_vantages`, `pack_and_carry`, `patrol_stations`, `fulfill_order`) following [STANDARD.md](skill_src/STANDARD.md) and [CONTRACT.md](skill_src/CONTRACT.md). Skill code holds no object names, categories, colors, shapes, counts, coordinates, layouts, or task names: targets, constraints, and job documents are supplied at call time, actions rely on live perception, claims carry evidence (`observed`, `inferred`, `commanded`), and ambiguous matches return candidates rather than guessing.
 - **Clear separation from benchmark inputs.** Files under `p1/plans/` are deterministic harness call inputs (selectors and runtime documents), not skill code.
 
 ## Verification
@@ -26,4 +26,4 @@ python scripts/check_generality.py --check
 python scripts/build_skillset.py --check
 ```
 
-`skillset/` passes `check_generality.py` with zero unwaived findings across all 13 skills.
+`skillset/` passes `check_generality.py` with zero unwaived findings across all 21 skills.

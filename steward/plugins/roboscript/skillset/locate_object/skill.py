@@ -15,7 +15,9 @@ DESCRIPTION = (
 )
 PARAMS = {
     "selector": (
-        "Required object: {id} or filters {category, on, near, exclude, affordance, role, color, min_confidence}. "
+        "Required object: {id} or filters {category, on, near, exclude, affordance, role, color, min_confidence, "
+        "graspable_only, max_extent_m, min_extent_m, z_range_m}. "
+        "graspable_only: true restricts matches to graspable items and excludes large floor-standing supports. "
         "color is a string or a list of strings and matches only a track that reports one of those words. "
         "A track without that attribute does not match. "
         "A category from the job instruction is enough. An id is optional and only for a track already "
@@ -253,7 +255,9 @@ def _validate_anchor(value, path, depth):
     anchor = parameter_fields(
         value, path,
         optional=("frame", "xy", "id", "category", "on", "near", "exclude",
-                  "affordance", "role", "color", "min_confidence", "on_evidence", "order_by", "of"),
+                  "affordance", "role", "color", "min_confidence", "on_evidence",
+                  "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+                  "order_by", "of"),
     )
     if "frame" in anchor or "xy" in anchor:
         return _validate_point(anchor, path)
@@ -270,7 +274,10 @@ def validate_selector(value, path="selector", *, depth=0):
             value = {"id": text} if ":" in text else {"category": [text]}
     if depth >= 4:
         raise SkillError(f"{path}: selectors can nest to four levels")
-    attrs = ("category", "on", "near", "exclude", "affordance", "role", "color", "min_confidence", "on_evidence")
+    attrs = (
+        "category", "on", "near", "exclude", "affordance", "role", "color",
+        "min_confidence", "on_evidence", "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+    )
     out = parameter_fields(value, path, optional=("id", *attrs, "order_by", "of"))
     if "id" in out:
         if any(key in out for key in attrs):
@@ -284,6 +291,24 @@ def validate_selector(value, path="selector", *, depth=0):
     if "min_confidence" in out:
         out["min_confidence"] = _parameter_number(out["min_confidence"], f"{path}.min_confidence",
                                                   minimum=0, maximum=1)
+    if "graspable_only" in out:
+        if type(out["graspable_only"]) is not bool:
+            raise SkillError(f"{path}.graspable_only: expected a boolean")
+    if "max_extent_m" in out:
+        out["max_extent_m"] = _parameter_number(out["max_extent_m"], f"{path}.max_extent_m", minimum=0)
+    if "min_extent_m" in out:
+        out["min_extent_m"] = _parameter_number(out["min_extent_m"], f"{path}.min_extent_m", minimum=0)
+    if "max_extent_m" in out and "min_extent_m" in out and out["min_extent_m"] > out["max_extent_m"]:
+        raise SkillError(f"{path}: min_extent_m must not exceed max_extent_m")
+    if "z_range_m" in out:
+        zr = out["z_range_m"]
+        if not isinstance(zr, list) or len(zr) != 2:
+            raise SkillError(f"{path}.z_range_m: expected [z_min, z_max]")
+        zmin = _parameter_number(zr[0], f"{path}.z_range_m[0]")
+        zmax = _parameter_number(zr[1], f"{path}.z_range_m[1]")
+        if zmin > zmax:
+            raise SkillError(f"{path}.z_range_m: z_min must not exceed z_max")
+        out["z_range_m"] = [zmin, zmax]
     if "on" in out:
         out["on"] = validate_selector(out["on"], f"{path}.on", depth=depth + 1)
     if "on_evidence" in out:
@@ -352,6 +377,31 @@ def _matches_attributes(obj, selector):
         item in (obj.get("affordances") or ()) for item in selector["affordance"]
     ):
         return False
+    if selector.get("graspable_only"):
+        affs = set(obj.get("affordances") or ())
+        if "graspable" not in affs:
+            return False
+        ext = _object_extent(obj)
+        if ext is not None and len(ext) >= 3 and _finite_number(ext[2]):
+            if max(float(ext[0]), float(ext[1])) >= 0.45 and float(ext[2]) >= 0.35:
+                return False
+    if "max_extent_m" in selector or "min_extent_m" in selector:
+        ext = _object_extent(obj)
+        if ext is None:
+            return False
+        span = max(float(ext[0]), float(ext[1]))
+        if "max_extent_m" in selector and span > selector["max_extent_m"]:
+            return False
+        if "min_extent_m" in selector and span < selector["min_extent_m"]:
+            return False
+    if "z_range_m" in selector:
+        pos = obj.get("position") or ()
+        if len(pos) < 3 or not _finite_number(pos[2]):
+            return False
+        zval = float(pos[2])
+        zmin, zmax = selector["z_range_m"]
+        if zval < zmin or zval > zmax:
+            return False
     if "color" in selector:
         reported = ()
         if "color" in obj:
@@ -729,7 +779,7 @@ def noted(status, detail, candidates=()):
 
 
 async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=True,
-                           prelude=False, omit_held=False, also=()):
+                           prelude=False, omit_held=False, also=(), color_fast_fail=False):
     """Resolve a selector. One survey covers this selector and any companions in also.
 
     A miss on an unobserved scene looks around once, visits room stops while a named support is
@@ -772,10 +822,23 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
         return needed
 
     def room_needed(snapshot):
+        skip = blocked(snapshot)
         for sel in search_needed(snapshot):
             _matched, sup = snap_one(snapshot, sel)
             if sup is not None and sup["candidates"]:
                 continue
+            # If selector has a resolved track `near` anchor, look near that anchor rather than touring room corners.
+            near = sel.get("near")
+            if isinstance(near, dict) and near.get("of"):
+                if any(aid for aid, _ in _reference_points(snapshot, near["of"], unique=False)):
+                    continue
+            # Suppress room tour on color miss when uncolored candidates exist, or on auto locate_object fast-fail.
+            if "color" in sel:
+                no_color = {k: v for k, v in sel.items() if k != "color"}
+                if no_color:
+                    alt_rows = resolve_selector(snapshot, no_color, exclude=skip)["candidates"]
+                    if (color_fast_fail and not prelude and alt_rows) or any(not row.get("color") for row in alt_rows):
+                        continue
             return True
         return False
 
@@ -819,10 +882,96 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
             here = nxt
         return out
 
+    def nav_clean(receipt):
+        if not receipt.get("withinRiskLimit"):
+            return False
+        if float(receipt.get("risk") or 0.0) > 0.05:
+            return False
+        issues = receipt.get("issues") or ()
+        return not any("passes within" in str(item).lower() for item in issues)
+
+    def stop_clear(snapshot, gx, gy, margin=0.52):
+        held = (snapshot.get("self") or {}).get("holding")
+        for obj in snapshot.get("objects") or ():
+            if not isinstance(obj, dict) or obj.get("existence", 1.0) < 0.5:
+                continue
+            if obj.get("id") == held or obj.get("on") is not None:
+                continue
+            pos = obj.get("position") or ()
+            if len(pos) < 2 or not (_finite_number(pos[0]) and _finite_number(pos[1])):
+                continue
+            oz = float(pos[2]) if len(pos) >= 3 and _finite_number(pos[2]) else 0.0
+            if oz > 1.80:
+                continue
+            size = _object_extent(obj) or ()
+            sx = float(size[0]) if len(size) >= 1 and _finite_number(size[0]) else 0.24
+            sy = float(size[1]) if len(size) >= 2 and _finite_number(size[1]) else 0.24
+            sz = float(size[2]) if len(size) >= 3 and _finite_number(size[2]) else 0.50
+            cat = obj.get("category")
+            is_shell = (cat in ("floor", "ceiling", "room")
+                        or (cat == "wall" and max(sx, sy) >= 3.0)
+                        or (max(sx, sy) >= 4.0 and sz <= 0.15))
+            if is_shell:
+                continue
+            hx, hy = sx / 2.0, sy / 2.0
+            if max(hx, hy) < 0.18 and not (0.85 <= oz <= 1.65):
+                continue
+            yaw_o = math.radians(float(obj.get("yawDeg") or 0.0)) if _finite_number(obj.get("yawDeg")) else 0.0
+            dx_o, dy_o = gx - float(pos[0]), gy - float(pos[1])
+            c_o, s_o = math.cos(yaw_o), math.sin(yaw_o)
+            lx = abs(dx_o * c_o + dy_o * s_o)
+            ly = abs(-dx_o * s_o + dy_o * c_o)
+            if math.hypot(max(0.0, lx - hx), max(0.0, ly - hy)) < margin:
+                return False
+        return True
+
+    def path_clear(snapshot, receipt, margin=0.40):
+        pts = (receipt.get("plan") or {}).get("path") or ()
+        for pt in pts:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2 and _finite_number(pt[0]) and _finite_number(pt[1]):
+                if not stop_clear(snapshot, float(pt[0]), float(pt[1]), margin=margin):
+                    return False
+        return True
+
     async def go(x, y, yaw):
-        for dx, dy in ((0.0, 0.0), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4)):
-            receipt = await ego.predict("navigate", x=x + dx, y=y + dy, yaw=yaw)
-            if not receipt.get("withinRiskLimit"):
+        snap_now = await ego.summary()
+        me_now = snap_now.get("self") or {}
+        mx_now = float(me_now["x"]) if _finite_number(me_now.get("x")) else None
+        my_now = float(me_now["y"]) if _finite_number(me_now.get("y")) else None
+        offsets = ((0.0, 0.0), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4),
+                   (0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8),
+                   (0.9, 0.9), (-0.9, 0.9), (0.9, -0.9), (-0.9, -0.9),
+                   (1.4, 0.0), (-1.4, 0.0), (0.0, 1.4), (0.0, -1.4))
+        use_move_base = True
+        for dx, dy in offsets:
+            gx, gy = x + dx, y + dy
+            if not stop_clear(snap_now, gx, gy):
+                continue
+            if (mx_now is not None and my_now is not None
+                    and math.hypot(gx - mx_now, gy - my_now) <= 0.22
+                    and not stop_clear(snap_now, mx_now, my_now, margin=0.40)):
+                continue
+            if use_move_base:
+                try:
+                    res = await ego.call(
+                        "move_base", xy=[round(gx, 3), round(gy, 3)],
+                        yaw_rad=round(yaw, 4), pos_tol_m=0.22, yaw_tol_deg=45.0,
+                        attempts=1, strict_clearance=True,
+                    )
+                    if isinstance(res, dict) and res.get("status") == "complete":
+                        after = await ego.summary()
+                        me_a = after.get("self") or {}
+                        if (_finite_number(me_a.get("x")) and _finite_number(me_a.get("y"))
+                                and stop_clear(after, float(me_a["x"]), float(me_a["y"]), margin=0.38)):
+                            return True
+                    continue
+                except SkillError as exc:
+                    if "unknown skill" not in str(exc):
+                        ego.log(f"survey move_base refused: {str(exc)[:120]}")
+                        continue
+                    use_move_base = False
+            receipt = await ego.predict("navigate", x=gx, y=gy, yaw=yaw)
+            if not nav_clean(receipt) or not path_clear(snap_now, receipt):
                 continue
             try:
                 job = await ego.run(receipt, wait_s=600.0)
@@ -867,7 +1016,7 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
                 x, y = tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)
                 receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
                 last = receipt
-                if not receipt.get("withinRiskLimit"):
+                if not nav_clean(receipt):
                     continue
                 try:
                     job = await ego.run(receipt, wait_s=600.0)
@@ -913,7 +1062,7 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
         matches, support = snap(summary)
     if room_needed(summary):
         me = summary["self"]
-        for x, y in stops(summary, [(me["x"], me["y"])])[:4]:
+        for x, y in stops(summary, [(me["x"], me["y"])])[:2]:
             if not room_needed(summary):
                 break
             ego.log(f"no match here, surveying from ({x:.2f}, {y:.2f})")
@@ -930,15 +1079,37 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
             break
         target = None
         for sel in pending:
-            if "on" not in sel:
-                continue
-            _matched, sup = snap_one(summary, sel)
-            if sup is None:
-                continue
-            for cand in sup["candidates"]:
-                if cand.get("id") not in viewed and cand.get("position"):
-                    target = cand["id"]
-                    break
+            if "on" in sel:
+                _matched, sup = snap_one(summary, sel)
+                if sup is not None:
+                    for cand in sup["candidates"]:
+                        if cand.get("id") not in viewed and cand.get("position"):
+                            target = cand["id"]
+                            break
+            if target is None and isinstance(sel.get("near"), dict) and sel["near"].get("of"):
+                for anchor_id, _pt in _reference_points(summary, sel["near"]["of"], unique=False):
+                    if anchor_id and anchor_id not in viewed:
+                        target = anchor_id
+                        break
+            if target is None and "color" in sel:
+                no_color = {k: v for k, v in sel.items() if k != "color"}
+                if no_color:
+                    for cand in resolve_selector(summary, no_color, exclude=blocked(summary))["candidates"]:
+                        if cand.get("id") in viewed or not cand.get("position") or cand.get("color"):
+                            continue
+                        # Skip thin vertical ungrounded barrier slices (high aspect ratio) while keeping real small items.
+                        cpos = cand.get("position") or ()
+                        csz = _object_extent(cand) or ()
+                        cz = float(cpos[2]) if len(cpos) >= 3 and _finite_number(cpos[2]) else 0.0
+                        if (cand.get("on") is None and 0.85 <= cz <= 1.65
+                                and len(csz) >= 3 and all(_finite_number(v) for v in csz[:3])):
+                            cmin = min(float(csz[0]), float(csz[1]))
+                            cmax = max(float(csz[0]), float(csz[1]))
+                            cz_ext = float(csz[2])
+                            if cmin <= 0.08 and cmax >= 2.0 * max(cmin, 1e-4) and cz_ext >= 0.10:
+                                continue
+                        target = cand["id"]
+                        break
             if target is not None:
                 break
         if target is None:
@@ -965,11 +1136,13 @@ async def run(ego, params) -> dict:
 
     summary, matches, support, flags = await resolve_observed(
         ego, selector, survey=mode != "never", prelude=mode == "always", omit_held=True,
+        color_fast_fail=(mode == "auto"),
     )
     explored, surveyed, looked = flags["explored"], flags["surveyed"], flags["looked"]
 
     rows, selected = matches["candidates"], matches["selected"]
     facts, station_ids = _location_facts(summary, matches, stations)
+    color_unmatched = []
     if not rows:
         if mode != "never" and support is not None and len(support["candidates"]) > 1 and support["selected"] is None:
             rows = support["candidates"]
@@ -977,13 +1150,41 @@ async def run(ego, params) -> dict:
             facts, _ = _location_facts(summary, support, ())
         else:
             status, message, remaining = "unknown", "No matching Ego track is available.", ["locate matching tracks"]
+            if "color" in selector:
+                bare = {k: v for k, v in selector.items() if k != "color"}
+                if bare:
+                    held_now = (summary.get("self") or {}).get("holding")
+                    skip_ids = {held_now} if held_now is not None else set()
+                    alt = resolve_selector(summary, bare, exclude=skip_ids)["candidates"]
+                    if alt:
+                        color_unmatched = alt
+                        bits = []
+                        for r in alt[:8]:
+                            xy = _object_xy(r)
+                            pt = f" at [{xy[0]:.2f},{xy[1]:.2f}]" if xy is not None else ""
+                            bits.append(f"{r['id']}({r.get('category')},color={r.get('color')}{pt})")
+                        sample = ", ".join(bits)
+                        message = (
+                            f"No track matched color={selector['color']}; {len(alt)} track(s) matched without color: "
+                            f"{sample}. Inspect these candidates with ego_inspect (lighting can shift color labels) instead of searching elsewhere."
+                        )
     elif count == "one" and selected is None:
         status = "ambiguous"
         message, remaining = "Choose a candidate id or a decisive ordering.", ["select one candidate"]
     else:
         status, message, remaining = "complete", f"Found {len(rows)} matching Ego track(s).", []
     message = noted(status, message, rows)
+    me = summary.get("self") or {}
+    distances_m = {}
+    if _finite_number(me.get("x")) and _finite_number(me.get("y")):
+        here = (float(me["x"]), float(me["y"]))
+        for row in rows:
+            pos = _object_xy(row)
+            if pos is not None and row.get("id"):
+                distances_m[row["id"]] = round(math.dist(here, pos), 3)
     result = make_result(status, message, facts=facts, candidates=rows, remaining=remaining,
                          held_after=(summary.get("self") or {}).get("holding", "unknown"))
+    if color_unmatched:
+        result["color_unmatched_candidates"] = color_unmatched
     return {**result, "selected": selected["id"] if selected is not None else None, "stations": station_ids,
-            "explored": explored, "surveyed": surveyed, "looked": looked}
+            "distances_m": distances_m, "explored": explored, "surveyed": surveyed, "looked": looked}

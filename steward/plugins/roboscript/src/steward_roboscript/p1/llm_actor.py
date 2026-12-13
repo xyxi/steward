@@ -74,6 +74,67 @@ camera cannot confirm), report it and go on; do not take the object out to redo 
 Execution tools need a `rationale`; keep it short."""
 
 
+SCENARIO_BRIEF = """You control a household/workshop robot (Steward) in a simulated environment through tools. Ego ids such as e:12 \
+come from ego_summary, ego_query, and ego_state. Ids can change after a motion, so look them up again rather than reusing old ones.
+
+Task (as the user stated it): {text}
+
+How to work:
+1. Start with skill_list and ego_summary to inspect the scene and initial robot/object state before acting.
+2. Written skills are tested general programs for whole operations. Prefer matching skills (`patrol_stations`, `fulfill_order`, \
+`pack_and_carry`, `transfer_object`, `place_held`, `pick_object`, `move_base`, `set_opening`, `wipe_surface`, \
+`tilt_held_container`, `survey_vantages`, `view_object`) \
+over raw `ego_predict` retry loops. Pass `params` as a JSON object string. Read `status` (`complete`, `partial`, `ambiguous`, \
+`blocked`, `unknown`) and its first-sentence guidance before acting again. When carrying an object to a support without mandatory \
+route checkpoints, call `place_held` or `transfer_object` directly instead of manually driving `move_base` through narrow gaps; use \
+`place_held` (not raw `ego_predict` loops) on tight supports.
+3. Low-level control is always available (`ego_predict`, `ego_execute`, `ego_explore`, `ego_inspect`, `ego_job`) when no written \
+skill fits. On single-arm robots, omit `arm`. `ego_predict` always takes `yaw` in radians (use `move_base` with `yaw_deg` for degrees).
+4. Read ALL ordering, staging, orientation, clearance, and non-disturbance constraints before acting:
+   - When the job requires visiting and inspecting several stations/zones without touching or disturbing anything, call \
+`patrol_stations` with the ordered stations (default wide standoff `1.35 m` and `0.72 m` clearance) instead of close `view_object` calls.
+   - When an item has a required grasp approach heading or a directional feature (e.g. handle) that must point toward a direction or \
+landmark at placement, pass `approach_yaw_deg` (on `pick_object`/`transfer_object`) and `face_toward` (with `feature_axis="+y"`, default \
+for side handles) on `place_held`/`transfer_object` instead of guessing manual angles. ONLY pass `approach_yaw_deg` or `face_toward` \
+when the task explicitly requires an approach direction or feature heading (use tight `approach_tol_deg=10` between fragile obstacles, \
+and pass `clear_of`/`protected` for preserved neighbors); omit them otherwise so the planner picks the fastest collision-free approach.
+   - For multi-item ordered fulfillment from a multi-bay structure, use `fulfill_order` (with `scan_structure` and `return_to`) or \
+`survey_vantages(mode="frontage", around=...)` and filter candidate searches with `graspable_only=true` so structural bins are excluded. \
+Lighting/shadows can shift perceived color labels: if a color-filtered search returns no match while `color_unmatched_candidates` exist, \
+inspect those candidates immediately with `ego_inspect` rather than touring the room with `locate_object(explore="always")` or `patrol_stations`.
+   - When staging or placing an item onto a support surface without an explicit requested corner/offset, use `fit="centred"` \
+(or `place_held` with `placement={{"mode":"centre"}}`) rather than inventing manual XY offsets; the planner checks clearance \
+against markers and existing items automatically. Prefer `transfer_object` directly over manual `move_base` + `pick_object` + \
+`move_base` + `place_held` loops when no mandatory route checkpoints exist, and never repeat a skill that already returned `complete`. \
+When restoring a moved item to its original spot, record its initial `[x, y]` from `ego_summary` before picking and restore with `place_held(at=[x, y])`.
+   - If the task allows only one container open at a time, strictly follow any explicit container opening order and always close the open \
+container completely before opening the next; when the task requires staging an item before restocking a target container (or exchanging \
+items between two containers) without explicitly specifying which container to open first, deduce which container currently holds the item \
+that must be staged first (usually the OTHER container, not the first container to be restocked) and open/close that source container first.
+   - When packing items into a carrier container and delivering it (with or without waypoints, unloading, or return), ALWAYS prefer \
+`pack_and_carry` end-to-end rather than manual `transfer_object` + `pick_object` + `move_base` + `place_held` loops, and omit per-item \
+`offset` unless exact coordinates are required so balanced inset centreline slots are computed automatically; verify each item's exact \
+`category` and `color` (prefer `{{"category":..., "color":...}}` selectors so items are never swapped), and always pass the enclosing \
+carrier container (never an inner item) as `container`. For multi-kit sequential deliveries, complete packing AND delivering the first \
+container kit (confirming `pack_and_carry` returned `complete`) before touching any item or container for the next kit. When delivering \
+a loaded container manually with `place_held` without an explicit requested corner/offset, default to the support centre \
+(`placement={{"mode":"centre"}}` / `offset=[0,0]`) — NEVER invent off-centre `at` coordinates or manual `yaw_deg` unless an explicit \
+position or directional feature heading is required, so the planner keeps the gripped rim on the near side with minimum reach — and pass \
+`keep_contents=true` to `pick_object` when lifting a container with loose/hidden contents.
+   - When shifting an internal sliding load inside a closed elongated container while held, pick with `keep_contents=true`, call \
+`tilt_held_container(support=<nearby support>, axis="long_axis", down_direction_deg=<bearing of target end>, allow_regrasp=true)` (omit \
+`roll_rad` so the host default meets minimum tilt), then lay it flat with `place_held` using `yaw_deg` so the marked end faces the target \
+landmark.
+   - When a task requires keeping an item held continuously in transit across intervening barriers or dividers without setting it down early, \
+map/locate the destination while empty-handed first if unseen, or pass `keep_held_on_failure=true` to `transfer_object` (or execute \
+`pick_object` -> `move_base(require_held=true)` -> `place_held`).
+   - Use `survey_vantages` (not `locate_object(explore="always")`) to look around known structures or occluders, and `ego_inspect` \
+to verify colors/details on candidate tracks.
+5. Call only skills listed by skill_list, by exact name. Before calling `finish`, re-check with `ego_summary` (or `ego_state`) \
+that every goal condition holds.
+Execution tools need a short `rationale`."""
+
+
 def load_key() -> str:
     key = os.environ.get("P1_LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY")
     path = os.environ.get("P1_LLM_KEY_FILE")
@@ -169,9 +230,18 @@ def shrink(messages: list[dict], keep_tail: int = 40, cap: int = 1500) -> None:
             message["content"] = message["content"][:cap] + " ...[cut]"
 
 
-async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: int, result_cap: int) -> int:
-    task = TASKS[task_id]
-    names = [name for name, _ in task.stages]
+async def run(task_id: str | None, stages_dir: Path | None, record: Path, max_calls: int, result_cap: int,
+              scenario_text: str | None = None) -> int:
+    if scenario_text is not None:
+        names: list[str] = []
+        task_text = scenario_text.strip()
+        staged = False
+    else:
+        assert task_id is not None
+        task = TASKS[task_id]
+        names = [name for name, _ in task.stages]
+        task_text = task.text
+        staged = True
     chat = Chat(os.environ.get("P1_LLM_BASE_URL", "https://api.deepseek.com"),
                 os.environ.get("P1_LLM_MODEL", "deepseek-chat"), load_key(),
                 float(os.environ["P1_LLM_TEMPERATURE"]) if os.environ.get("P1_LLM_TEMPERATURE") else None)
@@ -190,10 +260,19 @@ async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: in
         listed = await client.list_tools()
         mcp_tools = [t for t in listed.tools if t.name != "finish"]
         finish = next((t for t in listed.tools if t.name == "finish"), None)
-        tools = openai_tools(mcp_tools) + [STAGE_TOOL] + (openai_tools([finish]) if finish else [])
-        brief = BRIEF.format(text=task.text, stages="\n".join(f"{i + 1}. {n}" for i, n in enumerate(names)))
+        extra_tools = ([STAGE_TOOL] if staged else []) + (openai_tools([finish]) if finish else [])
+        tools = openai_tools(mcp_tools) + extra_tools
+        if staged:
+            brief = BRIEF.format(text=task_text, stages="\n".join(f"{i + 1}. {n}" for i, n in enumerate(names)))
+            start_prompt = "Begin. Work until every stage is done, then call finish."
+            nudge_prompt = ("Answer with a tool call: continue the task, call "
+                            "stage_done when a stage is complete, finish at the end.")
+        else:
+            brief = SCENARIO_BRIEF.format(text=task_text)
+            start_prompt = "Begin. Complete the task while obeying all constraints, then call finish."
+            nudge_prompt = "Answer with a tool call: continue the task, or call finish once every requirement holds."
         messages: list[dict] = [{"role": "system", "content": brief},
-                                {"role": "user", "content": "Begin. Work until every stage is done, then call finish."}]
+                                {"role": "user", "content": start_prompt}]
         next_stage = 0
         finished = False
         while chat.usage["calls"] < max_calls and not finished:
@@ -210,8 +289,7 @@ async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: in
                                "reasoning": (reply.get("reasoning_content") or "")[:1500],
                                "tools": [c["function"]["name"] for c in tool_calls]})
             if not tool_calls:
-                messages.append({"role": "user", "content": "Answer with a tool call: continue the task, call "
-                                                            "stage_done when a stage is complete, finish at the end."})
+                messages.append({"role": "user", "content": nudge_prompt})
                 save()
                 continue
             for call in tool_calls:
@@ -225,7 +303,7 @@ async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: in
                 if finished:
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": "episode over"})
                     continue
-                if name == "stage_done":
+                if staged and name == "stage_done":
                     stage = str(args.get("stage", ""))
                     expected = names[next_stage] if next_stage < len(names) else None
                     if stages_dir is not None:
@@ -252,12 +330,15 @@ async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: in
                     continue
                 if name == "finish":
                     finished = True
-                    end_note = args.get("note") or "finish"
-                    code = 0 if next_stage >= len(names) and all(v.get("ok") for v in verdicts) else 1
+                    end_note = str(args.get("note") or "finish")
+                    if staged:
+                        code = 0 if next_stage >= len(names) and all(v.get("ok") for v in verdicts) else 1
+                    else:
+                        code = 0
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": "finished"})
                     calls.append({"stage": None, "tool": name, "args": args, "t": round(time.monotonic() - started, 1)})
                     continue
-                stage_name = names[min(next_stage, len(names) - 1)]
+                stage_name = names[min(next_stage, len(names) - 1)] if staged else None
                 if name == "skill_call" and not isinstance(args.get("params", "{}"), str):
                     args["params"] = json.dumps(args["params"], ensure_ascii=False)
                 result = await client.call_tool(name, args)
@@ -266,27 +347,36 @@ async def run(task_id: str, stages_dir: Path | None, record: Path, max_calls: in
                               "structured": result.structured_content, "t": round(time.monotonic() - started, 1)})
                 # skill_list is the actor's whole menu: never cut it (a cut list hid the stage recipes).
                 cap = max(result_cap, 100_000) if name == "skill_list" else result_cap
-                current = names[min(next_stage, len(names) - 1)]
-                messages.append({"role": "tool", "tool_call_id": call["id"],
-                                 "content": f"[current stage: {current}] "
-                                            + text[:cap] + (" ...[cut]" if len(text) > cap else "")})
+                body = text[:cap] + (" ...[cut]" if len(text) > cap else "")
+                if staged:
+                    current = names[min(next_stage, len(names) - 1)]
+                    body = f"[current stage: {current}] " + body
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": body})
             save()
         if not finished:
             end_note = f"model call budget {max_calls} spent"
-        await client.call_tool("finish", {"note": end_note[:200]})
+            if not staged:
+                code = 2  # clean budget exhaustion (distinct from unexpected crash exit 1)
+        finish_res = await client.call_tool("finish", {"note": end_note[:200]})
+        if finish_res.is_error and code == 0:
+            code = 1
     save()
     return code
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m steward_roboscript.p1.llm_actor")
-    parser.add_argument("--task", required=True, choices=sorted(TASKS))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--task", choices=sorted(TASKS))
+    group.add_argument("--scenario-task-file", type=Path,
+                       help="UTF-8 file holding the built-in scenario's official task prompt (single-task mode)")
     parser.add_argument("--stages", type=Path)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--max-calls", type=int, default=int(os.environ.get("P1_LLM_MAX_CALLS", "120")))
     parser.add_argument("--result-cap", type=int, default=8000, help="characters of a tool result the model sees")
     args = parser.parse_args(argv)
-    return anyio.run(run, args.task, args.stages, args.record, args.max_calls, args.result_cap)
+    scenario_text = args.scenario_task_file.read_text(encoding="utf-8") if args.scenario_task_file else None
+    return anyio.run(run, args.task, args.stages, args.record, args.max_calls, args.result_cap, scenario_text)
 
 
 if __name__ == "__main__":

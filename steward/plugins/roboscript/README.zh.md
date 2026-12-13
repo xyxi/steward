@@ -84,7 +84,7 @@ MUJOCO_GL=egl .venv/bin/python plugins/roboscript/examples/kitchen_episode.py "$
 
 ## 通用技能库
 
-`skillset/` 是一个包含十三项通用技能的库。调用方给出目标和约束。技能测量现场、执行动作，并为结果报告证据。当多个轨迹同时匹配且调用没有给出排序时，技能返回这些候选。
+`skillset/` 是一个包含二十一项通用技能的库。调用方给出目标和约束。技能测量现场、执行动作，并为结果报告证据。当多个轨迹同时匹配且调用没有给出排序时，技能返回这些候选。
 
 [库说明](skillset/README.md) 列出这些技能，并说明一项工作中的一句话如何对应到每个阶段一次调用。[标准](skill_src/STANDARD.md) 陈述设计规则。[契约](skill_src/CONTRACT.md) 定义选择器、放置、回退、声明文档和结果。[通用性说明](GENERALITY.md) 说明这里的通用技能如何由全 Agent 自主 RSI 构建、不带人类先验与场景先验，以及通用性校验方法。
 

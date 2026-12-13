@@ -635,9 +635,19 @@ def call_name(node):
     return None
 
 
+def _class_body_functions(statements):
+    """Functions defined directly in a class body, including inside top-level if/else branches."""
+    for stmt in statements:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield stmt
+        elif isinstance(stmt, ast.If):
+            yield from _class_body_functions(stmt.body)
+            yield from _class_body_functions(stmt.orelse)
+
+
 def class_of(tree, function):
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and function in node.body:
+        if isinstance(node, ast.ClassDef) and function in _class_body_functions(node.body):
             return node.name
     return None
 
@@ -663,7 +673,7 @@ def resolve_functions(name, definitions, prefer, module_level):
         return modules if len(modules) == 1 else []
     if prefer is not None:
         owned = [item for item in choices if item[1] == prefer]
-        if len(owned) == 1:
+        if owned:
             return owned
     if len(choices) == 1:
         return list(choices)
@@ -795,7 +805,7 @@ def compared_skill_names(tree):
 
 def known_skill_names(text):
     names = set()
-    for match in re.finditer(r"(?<![\w])known:\s*([A-Za-z0-9_, ]+)", text):
+    for match in re.finditer(r"unknown skill[^\n]*known:[ \t]+([A-Za-z0-9_, ]+)", text):
         names.update(part.strip() for part in match.group(1).split(",") if IDENT.fullmatch(part.strip()))
     return names
 

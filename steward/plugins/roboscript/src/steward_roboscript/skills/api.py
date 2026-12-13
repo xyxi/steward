@@ -60,6 +60,10 @@ class EgoApi:
         yawDeg, sizeM, on, uncertaintyM, color, extentM, ...}], ...}``."""
         return (await self._request("GET", "/ego/summary")).json()
 
+    async def state(self) -> dict:
+        """Raw serialized Ego ``SceneState`` (``entities``, ``relations``, ``layers``, ``self``)."""
+        return (await self._request("GET", "/ego/state")).json()
+
     async def query(self, category: str | None = None, near: str | None = None,
                     radius: float | None = None) -> list[dict]:
         """Objects whose category is ``category`` (and within ``radius`` m of ``near``)."""

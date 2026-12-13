@@ -84,7 +84,7 @@ Maintain skill-specific logic in the deployed `skill.py` modules.
 
 ## General skill library
 
-`skillset/` is a library of thirteen general skills. The caller names the targets and the constraints. The skill measures the scene, moves, and reports the evidence. When several tracks match and the call does not order them, the skill returns the candidates.
+`skillset/` is a library of twenty-one general skills. The caller names the targets and the constraints. The skill measures the scene, moves, and reports the evidence. When several tracks match and the call does not order them, the skill returns the candidates.
 
 The [library guide](skillset/README.md) lists the skills and shows how a job sentence becomes one call per stage. The [standard](skill_src/STANDARD.md) states the design rules. The [contract](skill_src/CONTRACT.md) defines selectors, placement, fallbacks, declared documents, and results. [Generality](GENERALITY.md) explains how the skills are autonomously self-built via full-agent RSI as general capabilities without human or scene priors, and how generality is verified.
 

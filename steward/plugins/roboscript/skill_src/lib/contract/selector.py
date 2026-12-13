@@ -4,7 +4,9 @@ def _validate_anchor(value, path, depth):
     anchor = parameter_fields(
         value, path,
         optional=("frame", "xy", "id", "category", "on", "near", "exclude",
-                  "affordance", "role", "color", "min_confidence", "on_evidence", "order_by", "of"),
+                  "affordance", "role", "color", "min_confidence", "on_evidence",
+                  "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+                  "order_by", "of"),
     )
     if "frame" in anchor or "xy" in anchor:
         return _validate_point(anchor, path)
@@ -21,7 +23,10 @@ def validate_selector(value, path="selector", *, depth=0):
             value = {"id": text} if ":" in text else {"category": [text]}
     if depth >= 4:
         raise SkillError(f"{path}: selectors can nest to four levels")
-    attrs = ("category", "on", "near", "exclude", "affordance", "role", "color", "min_confidence", "on_evidence")
+    attrs = (
+        "category", "on", "near", "exclude", "affordance", "role", "color",
+        "min_confidence", "on_evidence", "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+    )
     out = parameter_fields(value, path, optional=("id", *attrs, "order_by", "of"))
     if "id" in out:
         if any(key in out for key in attrs):
@@ -35,6 +40,24 @@ def validate_selector(value, path="selector", *, depth=0):
     if "min_confidence" in out:
         out["min_confidence"] = _parameter_number(out["min_confidence"], f"{path}.min_confidence",
                                                   minimum=0, maximum=1)
+    if "graspable_only" in out:
+        if type(out["graspable_only"]) is not bool:
+            raise SkillError(f"{path}.graspable_only: expected a boolean")
+    if "max_extent_m" in out:
+        out["max_extent_m"] = _parameter_number(out["max_extent_m"], f"{path}.max_extent_m", minimum=0)
+    if "min_extent_m" in out:
+        out["min_extent_m"] = _parameter_number(out["min_extent_m"], f"{path}.min_extent_m", minimum=0)
+    if "max_extent_m" in out and "min_extent_m" in out and out["min_extent_m"] > out["max_extent_m"]:
+        raise SkillError(f"{path}: min_extent_m must not exceed max_extent_m")
+    if "z_range_m" in out:
+        zr = out["z_range_m"]
+        if not isinstance(zr, list) or len(zr) != 2:
+            raise SkillError(f"{path}.z_range_m: expected [z_min, z_max]")
+        zmin = _parameter_number(zr[0], f"{path}.z_range_m[0]")
+        zmax = _parameter_number(zr[1], f"{path}.z_range_m[1]")
+        if zmin > zmax:
+            raise SkillError(f"{path}.z_range_m: z_min must not exceed z_max")
+        out["z_range_m"] = [zmin, zmax]
     if "on" in out:
         out["on"] = validate_selector(out["on"], f"{path}.on", depth=depth + 1)
     if "on_evidence" in out:
@@ -103,6 +126,31 @@ def _matches_attributes(obj, selector):
         item in (obj.get("affordances") or ()) for item in selector["affordance"]
     ):
         return False
+    if selector.get("graspable_only"):
+        affs = set(obj.get("affordances") or ())
+        if "graspable" not in affs:
+            return False
+        ext = _object_extent(obj)
+        if ext is not None and len(ext) >= 3 and _finite_number(ext[2]):
+            if max(float(ext[0]), float(ext[1])) >= 0.45 and float(ext[2]) >= 0.35:
+                return False
+    if "max_extent_m" in selector or "min_extent_m" in selector:
+        ext = _object_extent(obj)
+        if ext is None:
+            return False
+        span = max(float(ext[0]), float(ext[1]))
+        if "max_extent_m" in selector and span > selector["max_extent_m"]:
+            return False
+        if "min_extent_m" in selector and span < selector["min_extent_m"]:
+            return False
+    if "z_range_m" in selector:
+        pos = obj.get("position") or ()
+        if len(pos) < 3 or not _finite_number(pos[2]):
+            return False
+        zval = float(pos[2])
+        zmin, zmax = selector["z_range_m"]
+        if zval < zmin or zval > zmax:
+            return False
     if "color" in selector:
         reported = ()
         if "color" in obj:

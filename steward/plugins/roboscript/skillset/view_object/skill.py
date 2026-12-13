@@ -237,7 +237,9 @@ def _validate_anchor(value, path, depth):
     anchor = parameter_fields(
         value, path,
         optional=("frame", "xy", "id", "category", "on", "near", "exclude",
-                  "affordance", "role", "color", "min_confidence", "on_evidence", "order_by", "of"),
+                  "affordance", "role", "color", "min_confidence", "on_evidence",
+                  "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+                  "order_by", "of"),
     )
     if "frame" in anchor or "xy" in anchor:
         return _validate_point(anchor, path)
@@ -253,7 +255,10 @@ def validate_selector(value, path="selector", *, depth=0):
             value = {"id": text} if ":" in text else {"category": [text]}
     if depth >= 4:
         raise SkillError(f"{path}: selectors can nest to four levels")
-    attrs = ("category", "on", "near", "exclude", "affordance", "role", "color", "min_confidence", "on_evidence")
+    attrs = (
+        "category", "on", "near", "exclude", "affordance", "role", "color",
+        "min_confidence", "on_evidence", "graspable_only", "max_extent_m", "min_extent_m", "z_range_m",
+    )
     out = parameter_fields(value, path, optional=("id", *attrs, "order_by", "of"))
     if "id" in out:
         if any(key in out for key in attrs):
@@ -267,6 +272,24 @@ def validate_selector(value, path="selector", *, depth=0):
     if "min_confidence" in out:
         out["min_confidence"] = _parameter_number(out["min_confidence"], f"{path}.min_confidence",
                                                   minimum=0, maximum=1)
+    if "graspable_only" in out:
+        if type(out["graspable_only"]) is not bool:
+            raise SkillError(f"{path}.graspable_only: expected a boolean")
+    if "max_extent_m" in out:
+        out["max_extent_m"] = _parameter_number(out["max_extent_m"], f"{path}.max_extent_m", minimum=0)
+    if "min_extent_m" in out:
+        out["min_extent_m"] = _parameter_number(out["min_extent_m"], f"{path}.min_extent_m", minimum=0)
+    if "max_extent_m" in out and "min_extent_m" in out and out["min_extent_m"] > out["max_extent_m"]:
+        raise SkillError(f"{path}: min_extent_m must not exceed max_extent_m")
+    if "z_range_m" in out:
+        zr = out["z_range_m"]
+        if not isinstance(zr, list) or len(zr) != 2:
+            raise SkillError(f"{path}.z_range_m: expected [z_min, z_max]")
+        zmin = _parameter_number(zr[0], f"{path}.z_range_m[0]")
+        zmax = _parameter_number(zr[1], f"{path}.z_range_m[1]")
+        if zmin > zmax:
+            raise SkillError(f"{path}.z_range_m: z_min must not exceed z_max")
+        out["z_range_m"] = [zmin, zmax]
     if "on" in out:
         out["on"] = validate_selector(out["on"], f"{path}.on", depth=depth + 1)
     if "on_evidence" in out:
@@ -331,6 +354,31 @@ def _matches_attributes(obj, selector):
         item in (obj.get("affordances") or ()) for item in selector["affordance"]
     ):
         return False
+    if selector.get("graspable_only"):
+        affs = set(obj.get("affordances") or ())
+        if "graspable" not in affs:
+            return False
+        ext = _object_extent(obj)
+        if ext is not None and len(ext) >= 3 and _finite_number(ext[2]):
+            if max(float(ext[0]), float(ext[1])) >= 0.45 and float(ext[2]) >= 0.35:
+                return False
+    if "max_extent_m" in selector or "min_extent_m" in selector:
+        ext = _object_extent(obj)
+        if ext is None:
+            return False
+        span = max(float(ext[0]), float(ext[1]))
+        if "max_extent_m" in selector and span > selector["max_extent_m"]:
+            return False
+        if "min_extent_m" in selector and span < selector["min_extent_m"]:
+            return False
+    if "z_range_m" in selector:
+        pos = obj.get("position") or ()
+        if len(pos) < 3 or not _finite_number(pos[2]):
+            return False
+        zval = float(pos[2])
+        zmin, zmax = selector["z_range_m"]
+        if zval < zmin or zval > zmax:
+            return False
     if "color" in selector:
         reported = ()
         if "color" in obj:
@@ -625,42 +673,120 @@ async def transport_view_run(ego, params):
     return result
 
 async def transport_view_approach(ego, summary, obj, distance, side=None, absolute=False):
-    """Face a track from the current approach ray. Same search as the deployed close look."""
+    """Face a track while keeping safe clearance from furniture and barriers (two-pass low-risk gating)."""
     distance = 1.0 if distance is None else float(distance)
     size = obj.get("extentM") or obj.get("sizeM") or [0.0, 0.0]
     if size and min(size[:2]) >= 0.4:
-        distance = max(distance, 0.55 + min(size[:2]) / 2)
+        distance = max(distance, 0.55 + min(size[:2]) / 2.0)
     me = summary["self"]
     tx, ty = obj["position"][:2]
     base = math.atan2(me["y"] - ty, me["x"] - tx)
-    headings = (0.0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4)
+    headings = (0.0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4, math.pi)
     if absolute and side is not None:
         base = float(side)
-        offsets = headings
+        offsets = (0.0, 0.12, -0.12, 0.25, -0.25, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4, math.pi)
     else:
         offsets = headings if side is None else (float(side),) + headings
-    last = None
-    for scale in (1.0, 1.25):
+    held_cur = transport_held(summary)
+    skip_ids = {obj["id"]}
+    if held_cur not in (None, "unknown"):
+        skip_ids.add(held_cur)
+    boxes = transport_remember_boxes(summary.get("objects") or (), exclude_ids=skip_ids)
+    sup_id = obj.get("on")
+    sup_row = None
+    if sup_id:
+        sup_row = next((item for item in (summary.get("objects") or ()) if item.get("id") == sup_id), None)
+        if all(box[0] != sup_id for box in boxes):
+            sup_sz = (sup_row or {}).get("sizeM") or (sup_row or {}).get("extentM")
+            sup_pos = (sup_row or {}).get("position")
+            if sup_row and sup_sz and sup_pos and len(sup_sz) >= 2 and max(float(sup_sz[0]), float(sup_sz[1])) >= 0.35:
+                boxes.append((sup_id, float(sup_pos[0]), float(sup_pos[1]),
+                              math.radians(float(sup_row.get("yawDeg") or 0.0)),
+                              float(sup_sz[0]) / 2.0, float(sup_sz[1]) / 2.0))
+    strict_m, relax_m, path_m = 0.48, 0.45, 0.44
+    sup_sz_chk = (sup_row or {}).get("sizeM") or (sup_row or {}).get("extentM") or ()
+    obj_sz_chk = obj.get("sizeM") or obj.get("extentM") or ()
+    unc_max = max(float(obj.get("uncertaintyM") or 0.0), float((sup_row or {}).get("uncertaintyM") or 0.0))
+    big_uncertain_sup = (
+        (sup_row and len(sup_sz_chk) >= 2 and max(float(sup_sz_chk[0]), float(sup_sz_chk[1])) >= 0.60)
+        or (len(obj_sz_chk) >= 2 and max(float(obj_sz_chk[0]), float(obj_sz_chk[1])) >= 0.60)
+    )
+    if big_uncertain_sup and unc_max >= 0.03:
+        strict_m, relax_m, path_m = 0.68, 0.58, 0.54
+        distance = max(distance, 1.15)
+    spots = []
+    if absolute and side is not None:
+        # Preserve the requested ray by backing out in distance before deviating off-axis.
         for off in offsets:
             ang = base + off
-            x, y = tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)
+            for scale in (1.0, 1.2, 1.4, 1.7, 2.0):
+                spots.append((tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)))
+    else:
+        for scale in (1.0, 1.3, 1.65, 2.0):
+            for off in offsets:
+                ang = base + off
+                spots.append((tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)))
+    clear_strict = [spot for spot in spots if transport_clear_of(boxes, *spot, strict_m)] if boxes else list(spots)
+    clear_relaxed = [spot for spot in spots if transport_clear_of(boxes, *spot, relax_m)] if boxes else list(spots)
+    deferred = []
+    last = None
+    # Pass 1: strict clearance + low-risk paths (rejects obstacle-grazing risk >= 0.2).
+    for x, y in clear_strict:
+        receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
+        last = receipt
+        if not receipt.get("withinRiskLimit"):
+            continue
+        issues_text = " ".join(str(item) for item in (receipt.get("issues") or ()))
+        risk_val = float(receipt.get("risk") or 0.0)
+        p_gap, _, _ = transport_path_clearance((receipt.get("plan") or {}).get("path") or [], boxes)
+        if risk_val > 0.05 or "passes within" in issues_text or p_gap < path_m:
+            deferred.append((x, y, receipt))
+            continue
+        try:
+            job = await transport_finish(ego, receipt, 600.0, 6, 300.0)
+        except SkillError as exc:
+            ego.log(f"view: navigate refused: {str(exc)[:120]}")
+            continue
+        if job.get("state") != "succeeded":
+            ego.log(f"view: navigate {job.get('state')}: {str(job.get('message'))[:120]}")
+            continue
+        await transport_sleep(ego, 1.5)
+        await transport_observe(ego)
+        return {"navigated": True, "at": [round(x, 3), round(y, 3)], "target": obj["id"]}
+    # Pass 2: allow moderate risk on verified clear paths (departure-forgiving p2_gap >= floor, never deadlocking docked departures).
+    p2_floor = max(0.40, path_m - 0.04)
+    tried_strict = set(clear_strict)
+    pass2 = [(x, y, rcpt) for x, y, rcpt in deferred] + [
+        (x, y, None) for x, y in clear_relaxed if (x, y) not in tried_strict
+    ]
+    moved_failed = False
+    for x, y, receipt in pass2:
+        if receipt is None or moved_failed:
+            if moved_failed:
+                snap_now = await ego.summary()
+                boxes = transport_remember_boxes(snap_now.get("objects") or (), exclude_ids=skip_ids)
             receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
             last = receipt
             if not receipt.get("withinRiskLimit"):
                 continue
-            try:
-                job = await transport_finish(ego, receipt, 600.0, 6, 300.0)
-            except SkillError as exc:
-                ego.log(f"view: navigate refused: {str(exc)[:120]}")
-                continue
-            if job.get("state") != "succeeded":
-                ego.log(f"view: navigate {job.get('state')}: {str(job.get('message'))[:120]}")
-                continue
-            await transport_sleep(ego, 1.5)
-            await transport_observe(ego)
-            return {"navigated": True, "at": [round(x, 3), round(y, 3)], "target": obj["id"]}
+        p2_gap, _, _ = transport_path_clearance((receipt.get("plan") or {}).get("path") or [], boxes)
+        if p2_gap < p2_floor:
+            continue
+        try:
+            job = await transport_finish(ego, receipt, 600.0, 6, 300.0)
+        except SkillError as exc:
+            ego.log(f"view: navigate refused: {str(exc)[:120]}")
+            moved_failed = True
+            continue
+        if job.get("state") != "succeeded":
+            ego.log(f"view: navigate {job.get('state')}: {str(job.get('message'))[:120]}")
+            moved_failed = True
+            continue
+        await transport_sleep(ego, 1.5)
+        await transport_observe(ego)
+        return {"navigated": True, "at": [round(x, 3), round(y, 3)], "target": obj["id"]}
     issues = (last or {}).get("issues", [])[:2]
-    ego.log(f"view: no reachable viewpoint of {obj['id']}: {issues}")
+    ego.log(f"view: no clear reachable viewpoint of {obj['id']}: {issues}")
     await transport_observe(ego)
     return {"navigated": False, "target": obj["id"], "issues": issues}
 
@@ -694,7 +820,7 @@ async def transport_sleep(ego, seconds, advisory=True):
         ego.log(f"sleep {seconds} s cut short: {str(exc)[:100]}")
 
 async def transport_view_clearance(ego, summary, obj, distance, side=None, looks=None, margin=0.55, extra_ids=()):
-    """Face a track while preferring viewpoints outside remembered large support boxes."""
+    """Face a track while preferring low-risk viewpoints outside remembered obstacle boxes."""
     distance = 0.9 if distance is None else float(distance)
     looks = 2 if looks is None else int(looks)
     me = summary["self"]
@@ -702,7 +828,11 @@ async def transport_view_clearance(ego, summary, obj, distance, side=None, looks
     base = math.atan2(me["y"] - ty, me["x"] - tx)
     if side is not None:
         base = float(side)
-    boxes = [box for box in transport_remember_boxes(summary["objects"]) if box[0] != obj["id"]]
+    held_cur = transport_held(summary)
+    skip_ids = {obj["id"]}
+    if held_cur not in (None, "unknown"):
+        skip_ids.add(held_cur)
+    boxes = transport_remember_boxes(summary["objects"], exclude_ids=skip_ids)
     for extra in extra_ids:
         if extra == obj["id"] or any(box[0] == extra for box in boxes):
             continue
@@ -711,22 +841,41 @@ async def transport_view_clearance(ego, summary, obj, distance, side=None, looks
         pos = (row or {}).get("position")
         if row and size and pos and len(size) >= 2:
             boxes.append((row["id"], float(pos[0]), float(pos[1]), math.radians(float(row.get("yawDeg") or 0.0)),
-                          size[0] / 2, size[1] / 2))
-    headings = (0.0, 0.45, -0.45, 0.9, -0.9, 1.4, -1.4)
+                          size[0] / 2.0, size[1] / 2.0))
+    sup_id = obj.get("on")
+    sup_row = next((item for item in (summary.get("objects") or ()) if item.get("id") == sup_id), None) if sup_id else None
+    sup_sz_chk = (sup_row or {}).get("sizeM") or (sup_row or {}).get("extentM") or ()
+    obj_sz_chk = obj.get("sizeM") or obj.get("extentM") or ()
+    unc_max = max(float(obj.get("uncertaintyM") or 0.0), float((sup_row or {}).get("uncertaintyM") or 0.0))
+    path_m = 0.44
+    big_uncertain_sup = (
+        (sup_row and len(sup_sz_chk) >= 2 and max(float(sup_sz_chk[0]), float(sup_sz_chk[1])) >= 0.60)
+        or (len(obj_sz_chk) >= 2 and max(float(obj_sz_chk[0]), float(obj_sz_chk[1])) >= 0.60)
+    )
+    if big_uncertain_sup and unc_max >= 0.03:
+        margin = max(float(margin), 0.68)
+        path_m = 0.54
+        distance = max(distance, 1.15)
+    headings = (0.0, 0.45, -0.45, 0.9, -0.9, 1.4, -1.4, 2.2, -2.2)
     spots = []
-    for scale in (1.0, 1.3, 1.6):
+    for scale in (1.0, 1.3, 1.65, 2.0):
         for off in headings:
             ang = base + off
             spots.append((tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)))
-    clear = [spot for spot in spots if transport_clear_of(boxes, *spot, margin)]
+    clear = [spot for spot in spots if transport_clear_of(boxes, *spot, margin)] if boxes else list(spots)
     if boxes and len(clear) < len(spots):
         ego.log(f"view: {len(spots) - len(clear)} of {len(spots)} viewpoints of {obj['id']} within "
-                f"{margin} m of a support box; trying the clear ones first")
-    if not clear and boxes:
-        clear = [max(spots, key=lambda spot: min(transport_gap(box, *spot) for box in boxes))]
+                f"{margin} m of an obstacle box; trying the clear ones first")
+    relaxed = [spot for spot in spots if transport_clear_of(boxes, *spot, max(0.45, path_m)) and spot not in set(clear)] if boxes else []
+    deferred = []
     for x, y in clear:
         receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
         if not receipt.get("withinRiskLimit"):
+            continue
+        issues_text = " ".join(str(item) for item in (receipt.get("issues") or ()))
+        p_gap, _, _ = transport_path_clearance((receipt.get("plan") or {}).get("path") or [], boxes)
+        if float(receipt.get("risk") or 0.0) > 0.05 or "passes within" in issues_text or p_gap < path_m:
+            deferred.append((x, y, receipt))
             continue
         try:
             job = await transport_finish(ego, receipt, 1200.0, 3, 1200.0)
@@ -740,7 +889,34 @@ async def transport_view_clearance(ego, summary, obj, distance, side=None, looks
             await transport_sleep(ego, 1.0)
             await ego.observe()
         return {"navigated": True, "at": [round(x, 3), round(y, 3)], "target": obj["id"]}
-    ego.log(f"view: no reachable viewpoint of {obj['id']}")
+    p2_floor = max(0.40, path_m - 0.04)
+    moved_failed = False
+    for x, y, receipt in deferred + [(rx, ry, None) for rx, ry in relaxed]:
+        if receipt is None or moved_failed:
+            if moved_failed:
+                snap_now = await ego.summary()
+                boxes = transport_remember_boxes(snap_now.get("objects") or (), exclude_ids=skip_ids)
+            receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
+            if not receipt.get("withinRiskLimit"):
+                continue
+        p2_gap, _, _ = transport_path_clearance((receipt.get("plan") or {}).get("path") or [], boxes)
+        if p2_gap < p2_floor:
+            continue
+        try:
+            job = await transport_finish(ego, receipt, 1200.0, 3, 1200.0)
+        except SkillError as exc:
+            ego.log(f"view: navigate refused: {str(exc)[:120]}")
+            moved_failed = True
+            continue
+        if job.get("state") != "succeeded":
+            ego.log(f"view: navigate {job.get('state')}: {str(job.get('message'))[:120]}")
+            moved_failed = True
+            continue
+        for _ in range(max(1, looks)):
+            await transport_sleep(ego, 1.0)
+            await ego.observe()
+        return {"navigated": True, "at": [round(x, 3), round(y, 3)], "target": obj["id"]}
+    ego.log(f"view: no clear reachable viewpoint of {obj['id']}")
     await ego.observe()
     return {"navigated": False, "target": obj["id"]}
 
@@ -754,27 +930,100 @@ def transport_gap(box, x, y):
 def transport_clear_of(boxes, x, y, margin):
     return all(transport_gap(box, x, y) >= margin for box in boxes)
 
-def transport_remember_boxes(objects):
+def transport_path_clearance(path, boxes, step=0.05):
+    """Minimum clearance along a 2D polyline to oriented obstacle boxes: (min_gap, worst_pt, worst_box)."""
+    if not path or not boxes:
+        return math.inf, None, None
+    pts = [(float(p[0]), float(p[1])) for p in path if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if not pts:
+        return math.inf, None, None
+    p0 = pts[0]
+    start_gaps = {box[0]: transport_gap(box, p0[0], p0[1]) for box in boxes}
+    samples = [p0]
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        seg = math.hypot(bx - ax, by - ay)
+        n = max(1, int(math.ceil(seg / max(0.02, float(step)))))
+        for k in range(1, n + 1):
+            t = k / n
+            samples.append((ax + (bx - ax) * t, ay + (by - ay) * t))
+    min_gap = math.inf
+    worst_pt = None
+    worst_box = None
+    for x, y in samples:
+        near_start = len(pts) > 1 and math.hypot(x - p0[0], y - p0[1]) <= 0.15
+        for box in boxes:
+            g = transport_gap(box, x, y)
+            if near_start and start_gaps[box[0]] <= g + 0.01:
+                continue
+            if g < min_gap:
+                min_gap = g
+                worst_pt = (x, y)
+                worst_box = box
+    return min_gap, worst_pt, worst_box
+
+def transport_remember_boxes(objects, exclude_ids=()):
     """Keep, per track id, the largest box seen (a split track shrinks the box it is left with)."""
+    skip = set(exclude_ids or ())
     store = transport_box_store()
-    for box in transport_support_boxes(objects):
+    for box in transport_support_boxes(objects, exclude_ids=skip):
         old = store.get(box[0])
         if old is None or box[4] * box[5] >= old[4] * old[5]:
             store[box[0]] = box
-    return list(store.values())
+    return [box for box in store.values() if box[0] not in skip]
 
-def transport_support_boxes(objects):
-    """Large floor-standing boxes: horizontal size at least 0.5 m, height 0.5-1.0 m, bottom near the floor."""
+def transport_support_boxes(objects, exclude_ids=()):
+    """Floor-standing non-wall obstacles (tables, barriers, dividers) and partial-height tabletops."""
+    skip = set(exclude_ids or ())
     boxes = []
     for obj in objects:
+        oid = obj.get("id")
+        if oid in skip:
+            continue
         size = obj.get("sizeM") or obj.get("extentM")
         pos = obj.get("position")
-        if not size or not pos or len(size) < 3:
+        if not size or not pos or len(size) < 3 or len(pos) < 3:
             continue
-        broad = min(size[0], size[1]) >= 0.5 and 0.5 <= size[2] <= 1.0 and float(pos[2]) - size[2] / 2 <= 0.1
-        if broad:
-            boxes.append((obj["id"], float(pos[0]), float(pos[1]), math.radians(float(obj.get("yawDeg") or 0.0)),
-                          size[0] / 2, size[1] / 2))
+        sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+        pz = float(pos[2])
+        cat = obj.get("category")
+        affs = set(obj.get("affordances") or ())
+        # Skip room shell tracks (floor/ceiling/room and outer walls >= 3.0 m) while keeping interior barriers/dividers.
+        is_shell = (cat in ("floor", "ceiling", "room")
+                    or (cat == "wall" and max(sx, sy) >= 3.0)
+                    or (max(sx, sy) >= 3.0 and min(sx, sy) <= 0.25 and sz >= 1.2)
+                    or (max(sx, sy) >= 4.0 and sz <= 0.15))
+        if is_shell:
+            continue
+        min_w = 0.20 if "graspable" not in affs else 0.35
+        floor_obstacle = (pz - sz / 2.0 <= 0.15) and (sz >= 0.35) and (max(sx, sy) >= min_w)
+        partial_top = max(sx, sy) >= 0.50 and min(sx, sy) >= 0.35 and 0.30 <= pz <= 1.15 and sz >= 0.03
+        if floor_obstacle or partial_top:
+            boxes.append((oid, float(pos[0]), float(pos[1]), math.radians(float(obj.get("yawDeg") or 0.0)),
+                          sx / 2.0, sy / 2.0))
+    # Unsupported elevated fragments inside robot height band indicate ungrounded upper slices of tall barriers.
+    base_boxes = list(boxes)
+    for obj in objects:
+        if obj.get("on") is not None or obj.get("existence", 1.0) < 0.5:
+            continue
+        oid = obj.get("id")
+        if oid in skip or any(b[0] == oid for b in base_boxes):
+            continue
+        size = obj.get("sizeM") or obj.get("extentM")
+        pos = obj.get("position")
+        if not size or not pos or len(size) < 3 or len(pos) < 3:
+            continue
+        sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+        pz = float(pos[2])
+        bot_z = pz - sz / 2.0
+        cat = obj.get("category")
+        if cat in ("floor", "ceiling", "room") or max(sx, sy) >= 3.0:
+            continue
+        if 0.85 <= pz <= 1.85 and 0.45 <= bot_z <= 1.65 and max(sx, sy) >= 0.08:
+            if all(transport_gap(b, float(pos[0]), float(pos[1])) > 0.05 for b in base_boxes):
+                boxes.append((oid, float(pos[0]), float(pos[1]), math.radians(float(obj.get("yawDeg") or 0.0)),
+                              max(sx / 2.0, 0.05), max(sy / 2.0, 0.05)))
     return boxes
 
 def transport_box_store():
@@ -911,7 +1160,7 @@ def noted(status, detail, candidates=()):
 
 
 async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=True,
-                           prelude=False, omit_held=False, also=()):
+                           prelude=False, omit_held=False, also=(), color_fast_fail=False):
     """Resolve a selector. One survey covers this selector and any companions in also.
 
     A miss on an unobserved scene looks around once, visits room stops while a named support is
@@ -954,10 +1203,23 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
         return needed
 
     def room_needed(snapshot):
+        skip = blocked(snapshot)
         for sel in search_needed(snapshot):
             _matched, sup = snap_one(snapshot, sel)
             if sup is not None and sup["candidates"]:
                 continue
+            # If selector has a resolved track `near` anchor, look near that anchor rather than touring room corners.
+            near = sel.get("near")
+            if isinstance(near, dict) and near.get("of"):
+                if any(aid for aid, _ in _reference_points(snapshot, near["of"], unique=False)):
+                    continue
+            # Suppress room tour on color miss when uncolored candidates exist, or on auto locate_object fast-fail.
+            if "color" in sel:
+                no_color = {k: v for k, v in sel.items() if k != "color"}
+                if no_color:
+                    alt_rows = resolve_selector(snapshot, no_color, exclude=skip)["candidates"]
+                    if (color_fast_fail and not prelude and alt_rows) or any(not row.get("color") for row in alt_rows):
+                        continue
             return True
         return False
 
@@ -1001,10 +1263,96 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
             here = nxt
         return out
 
+    def nav_clean(receipt):
+        if not receipt.get("withinRiskLimit"):
+            return False
+        if float(receipt.get("risk") or 0.0) > 0.05:
+            return False
+        issues = receipt.get("issues") or ()
+        return not any("passes within" in str(item).lower() for item in issues)
+
+    def stop_clear(snapshot, gx, gy, margin=0.52):
+        held = (snapshot.get("self") or {}).get("holding")
+        for obj in snapshot.get("objects") or ():
+            if not isinstance(obj, dict) or obj.get("existence", 1.0) < 0.5:
+                continue
+            if obj.get("id") == held or obj.get("on") is not None:
+                continue
+            pos = obj.get("position") or ()
+            if len(pos) < 2 or not (_finite_number(pos[0]) and _finite_number(pos[1])):
+                continue
+            oz = float(pos[2]) if len(pos) >= 3 and _finite_number(pos[2]) else 0.0
+            if oz > 1.80:
+                continue
+            size = _object_extent(obj) or ()
+            sx = float(size[0]) if len(size) >= 1 and _finite_number(size[0]) else 0.24
+            sy = float(size[1]) if len(size) >= 2 and _finite_number(size[1]) else 0.24
+            sz = float(size[2]) if len(size) >= 3 and _finite_number(size[2]) else 0.50
+            cat = obj.get("category")
+            is_shell = (cat in ("floor", "ceiling", "room")
+                        or (cat == "wall" and max(sx, sy) >= 3.0)
+                        or (max(sx, sy) >= 4.0 and sz <= 0.15))
+            if is_shell:
+                continue
+            hx, hy = sx / 2.0, sy / 2.0
+            if max(hx, hy) < 0.18 and not (0.85 <= oz <= 1.65):
+                continue
+            yaw_o = math.radians(float(obj.get("yawDeg") or 0.0)) if _finite_number(obj.get("yawDeg")) else 0.0
+            dx_o, dy_o = gx - float(pos[0]), gy - float(pos[1])
+            c_o, s_o = math.cos(yaw_o), math.sin(yaw_o)
+            lx = abs(dx_o * c_o + dy_o * s_o)
+            ly = abs(-dx_o * s_o + dy_o * c_o)
+            if math.hypot(max(0.0, lx - hx), max(0.0, ly - hy)) < margin:
+                return False
+        return True
+
+    def path_clear(snapshot, receipt, margin=0.40):
+        pts = (receipt.get("plan") or {}).get("path") or ()
+        for pt in pts:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2 and _finite_number(pt[0]) and _finite_number(pt[1]):
+                if not stop_clear(snapshot, float(pt[0]), float(pt[1]), margin=margin):
+                    return False
+        return True
+
     async def go(x, y, yaw):
-        for dx, dy in ((0.0, 0.0), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4)):
-            receipt = await ego.predict("navigate", x=x + dx, y=y + dy, yaw=yaw)
-            if not receipt.get("withinRiskLimit"):
+        snap_now = await ego.summary()
+        me_now = snap_now.get("self") or {}
+        mx_now = float(me_now["x"]) if _finite_number(me_now.get("x")) else None
+        my_now = float(me_now["y"]) if _finite_number(me_now.get("y")) else None
+        offsets = ((0.0, 0.0), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4),
+                   (0.8, 0.0), (-0.8, 0.0), (0.0, 0.8), (0.0, -0.8),
+                   (0.9, 0.9), (-0.9, 0.9), (0.9, -0.9), (-0.9, -0.9),
+                   (1.4, 0.0), (-1.4, 0.0), (0.0, 1.4), (0.0, -1.4))
+        use_move_base = True
+        for dx, dy in offsets:
+            gx, gy = x + dx, y + dy
+            if not stop_clear(snap_now, gx, gy):
+                continue
+            if (mx_now is not None and my_now is not None
+                    and math.hypot(gx - mx_now, gy - my_now) <= 0.22
+                    and not stop_clear(snap_now, mx_now, my_now, margin=0.40)):
+                continue
+            if use_move_base:
+                try:
+                    res = await ego.call(
+                        "move_base", xy=[round(gx, 3), round(gy, 3)],
+                        yaw_rad=round(yaw, 4), pos_tol_m=0.22, yaw_tol_deg=45.0,
+                        attempts=1, strict_clearance=True,
+                    )
+                    if isinstance(res, dict) and res.get("status") == "complete":
+                        after = await ego.summary()
+                        me_a = after.get("self") or {}
+                        if (_finite_number(me_a.get("x")) and _finite_number(me_a.get("y"))
+                                and stop_clear(after, float(me_a["x"]), float(me_a["y"]), margin=0.38)):
+                            return True
+                    continue
+                except SkillError as exc:
+                    if "unknown skill" not in str(exc):
+                        ego.log(f"survey move_base refused: {str(exc)[:120]}")
+                        continue
+                    use_move_base = False
+            receipt = await ego.predict("navigate", x=gx, y=gy, yaw=yaw)
+            if not nav_clean(receipt) or not path_clear(snap_now, receipt):
                 continue
             try:
                 job = await ego.run(receipt, wait_s=600.0)
@@ -1049,7 +1397,7 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
                 x, y = tx + scale * distance * math.cos(ang), ty + scale * distance * math.sin(ang)
                 receipt = await ego.predict("navigate", x=x, y=y, yaw=math.atan2(ty - y, tx - x))
                 last = receipt
-                if not receipt.get("withinRiskLimit"):
+                if not nav_clean(receipt):
                     continue
                 try:
                     job = await ego.run(receipt, wait_s=600.0)
@@ -1095,7 +1443,7 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
         matches, support = snap(summary)
     if room_needed(summary):
         me = summary["self"]
-        for x, y in stops(summary, [(me["x"], me["y"])])[:4]:
+        for x, y in stops(summary, [(me["x"], me["y"])])[:2]:
             if not room_needed(summary):
                 break
             ego.log(f"no match here, surveying from ({x:.2f}, {y:.2f})")
@@ -1112,15 +1460,37 @@ async def resolve_observed(ego, selector, *, exclude=(), summary=None, survey=Tr
             break
         target = None
         for sel in pending:
-            if "on" not in sel:
-                continue
-            _matched, sup = snap_one(summary, sel)
-            if sup is None:
-                continue
-            for cand in sup["candidates"]:
-                if cand.get("id") not in viewed and cand.get("position"):
-                    target = cand["id"]
-                    break
+            if "on" in sel:
+                _matched, sup = snap_one(summary, sel)
+                if sup is not None:
+                    for cand in sup["candidates"]:
+                        if cand.get("id") not in viewed and cand.get("position"):
+                            target = cand["id"]
+                            break
+            if target is None and isinstance(sel.get("near"), dict) and sel["near"].get("of"):
+                for anchor_id, _pt in _reference_points(summary, sel["near"]["of"], unique=False):
+                    if anchor_id and anchor_id not in viewed:
+                        target = anchor_id
+                        break
+            if target is None and "color" in sel:
+                no_color = {k: v for k, v in sel.items() if k != "color"}
+                if no_color:
+                    for cand in resolve_selector(summary, no_color, exclude=blocked(summary))["candidates"]:
+                        if cand.get("id") in viewed or not cand.get("position") or cand.get("color"):
+                            continue
+                        # Skip thin vertical ungrounded barrier slices (high aspect ratio) while keeping real small items.
+                        cpos = cand.get("position") or ()
+                        csz = _object_extent(cand) or ()
+                        cz = float(cpos[2]) if len(cpos) >= 3 and _finite_number(cpos[2]) else 0.0
+                        if (cand.get("on") is None and 0.85 <= cz <= 1.65
+                                and len(csz) >= 3 and all(_finite_number(v) for v in csz[:3])):
+                            cmin = min(float(csz[0]), float(csz[1]))
+                            cmax = max(float(csz[0]), float(csz[1]))
+                            cz_ext = float(csz[2])
+                            if cmin <= 0.08 and cmax >= 2.0 * max(cmin, 1e-4) and cz_ext >= 0.10:
+                                continue
+                        target = cand["id"]
+                        break
             if target is not None:
                 break
         if target is None:

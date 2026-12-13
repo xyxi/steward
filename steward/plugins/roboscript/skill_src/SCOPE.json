@@ -198,6 +198,62 @@
         "flip_toy_assembly",
         "lay_belly_up_at_edge"
       ]
+    },
+    "move_base": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
+    },
+    "set_opening": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
+    },
+    "wipe_surface": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
+    },
+    "tilt_held_container": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
+    },
+    "survey_vantages": {
+      "layer": "core",
+      "specificity": "general",
+      "family": "viewing",
+      "tasks": [],
+      "replaces": []
+    },
+    "pack_and_carry": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
+    },
+    "patrol_stations": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "viewing",
+      "tasks": [],
+      "replaces": []
+    },
+    "fulfill_order": {
+      "layer": "recipe",
+      "specificity": "general",
+      "family": "transport",
+      "tasks": [],
+      "replaces": []
     }
   }
 }

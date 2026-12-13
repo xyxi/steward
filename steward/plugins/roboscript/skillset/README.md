@@ -1,6 +1,6 @@
 # General skill library
 
-This directory is a library of thirteen general skills. A general skill is one capability, such as moving a track, nesting pieces, or fastening a joint. It does not contain the names of a particular job. The caller supplies the targets, the placement, the limits, and any declared drawing or manual. The skill measures the live scene, acts when the request is resolved, and returns a result whose claims carry evidence.
+This directory is a library of twenty-one general skills. A general skill is one capability, such as moving a track, nesting pieces, navigating a route, patrolling stations, fulfilling an ordered sequence, wiping a surface, or fastening a joint. It does not contain the names of a particular job. The caller supplies the targets, the placement, the limits, and any declared drawing or manual. The skill measures the live scene, acts when the request is resolved, and returns a result whose claims carry evidence.
 
 Each skill is a directory with one `skill.py`. The module defines `NAME`, `DESCRIPTION`, `PARAMS`, and `async def run(ego, params)`. `PARAMS` maps every accepted argument name to a short description. The strings in that card are the parameter list. The table below uses those names. An ordinary call sets the main parameters. The card in the module lists the rest.
 
@@ -18,15 +18,15 @@ The caller names the targets and the constraints. The skill measures the current
 
 The same three sentences are the rule behind the [standard](../skill_src/STANDARD.md) and the [contract](../skill_src/CONTRACT.md). A job changes by changing the call. The skill module stays as it is.
 
-## The thirteen skills
+## The twenty-one skills
 
 | Skill | Capability | Main parameters | Typical result |
 | --- | --- | --- | --- |
 | `locate_object` | Report every track that matches a selector. | `selector`, `count`, `explore`, `stations` | The matching tracks, or `ambiguous` or `unknown`. |
-| `view_object` | Face a track or a map point and return the view. | `target` or `place`, `distance_m`, `scan`, `bearing`, `looks` | Position and size of what is seen. |
-| `pick_object` | Grasp each selected track, and set down a different track already in the hand. | `object`, `protected`, `attempts`, `support` | `complete` when every track is held. `partial` leaves the rest in `remaining`. |
-| `place_held` | Put the held track on a support and leave it there. | `support`, `settle`, `placement`, `heading`, `fallback` | `complete` when the track has been released. |
-| `transfer_object` | Move each requested track onto its destination. | `transfers`, or `object` and `destination`; `fit`, `relation`, `attempts`, `fallback` | `complete`, or `partial` with the unfinished transfers in `remaining`. |
+| `view_object` | Face a track or a map point and return the view. | `target` or `place`, `distance_m`, `scan`, `bearing`, `looks`, `clear_of` | Position and size of what is seen. |
+| `pick_object` | Grasp each selected track, and set down a different track already in the hand. | `object`, `protected`, `attempts`, `support`, `clear_of`, `keep_contents` | `complete` when every track is held. `partial` leaves the rest in `remaining`. |
+| `place_held` | Put the held track on a support and leave it there. | `support`, `settle`, `placement`, `heading`, `plan_only`, `fallback` | `complete` when the track has been released. |
+| `transfer_object` | Move each requested track onto its destination. | `transfers`, or `object` and `destination`; `fit`, `relation`, `yaw_deg`, `keep_contents`, `attempts`, `fallback` | `complete`, or `partial` with the unfinished transfers in `remaining`. |
 | `arrange_row` | Carry the selected pieces into one row on the support they already stand on. | `items`, `support`, `order`, `gap` | `complete` when a fresh look confirms the row. Otherwise `partial`. |
 | `nest_objects` | Nest the selected pieces by measured opening and set them on a support. | `items`, `nest_label`, `support`, `source`, `place_rest`, `order` | The nest is on the support. With `place_rest`, the other pieces stand beside it. |
 | `exchange_contents` | Exchange the loose contents of two containers through staging supports, then close both. | `containers`, `staging`, `operation`, `document` | `complete` when both containers are closed. |
@@ -35,6 +35,14 @@ The same three sentences are the rule behind the [standard](../skill_src/STANDAR
 | `fasten_joint` | Seat fasteners into sites and drive them, including the look and the tool. | `workpiece`, `fastener`, `tool`, `support`, `assign`, `order`, `operation`, `document`, `items` | `complete`, or `partial` with the unfinished sites in `remaining`. |
 | `attach_part` | Fasten the parts listed in a declared manual onto the workpiece, in that order. | `manual` or `steps`, `workpiece`, `support`, `tool`, `fastener` | `complete` when each joint has been checked. |
 | `orient_for_access` | Turn or shift the workpiece so the requested face can be reached. | `workpiece`, `support`, `target` | `complete` when the requested posture is measured. |
+| `move_base` | Drive the robot base to a map pose or ordered waypoints with residual verification and obstacle clearance. | `xy` or `waypoints`, `yaw_deg`/`yaw_rad`, `pos_tol_m`, `require_held`, `strict_clearance`, `remaining` | `complete` when all legs reach tolerance; `partial` returns remaining legs. |
+| `set_opening` | Open or close a pullable drawer or cabinet door and verify the measured opening. | `target`, `state` (`open`/`closed`), `attempts` | `complete` when the opening matches the requested state. |
+| `wipe_surface` | Wipe a support surface with a held implement using obstacle-clipped, margin-safe sweeps. | `support`, `strokes` or `region`, `implement`, `attempts`, `avoid_obstacles`, `remaining` | `complete` when all planned strokes succeed; `partial` returns `remaining`. |
+| `tilt_held_container` | Tilt a held (or selected) container over a support along a requested axis or downward direction. | `support`, `container`, `axis`, `roll_rad`, `down_direction_deg`/`down_direction_rad`, `allow_regrasp` | `complete` when the tilt executes cleanly. |
+| `survey_vantages` | Visit multiple obstacle-clear viewing vantages around an anchor (ring or frontage) or explicit list to observe occluded tracks. | `around` or `vantages`, `mode`, `selector`, `distance_m`, `count`, `stop_when_found`, `dwell_s` | `complete` with visited vantages and fresh matching tracks. |
+| `pack_and_carry` | Pack items along a container centreline, carry the loaded container (optionally via waypoints), deliver, and optionally unload/return. | `container`, `items`, `destination`, `waypoints`, `destination_offset`, `unload`, `return_to` | `complete` when pack, delivery, and optional unload/return finish. |
+| `patrol_stations` | Safely visit and visually inspect an ordered sequence of stations with wide obstacle clearance and divider detours. | `stations`, `standoff_m`, `clearance_m`, `clear_of`, `dwell_s`, `attempts`, `remaining` | `complete` with per-station fresh visible items; `partial` returns remaining stations. |
+| `fulfill_order` | Execute an ordered multi-step transfer list strictly sequentially, with optional frontage scan beforehand and return navigation afterwards. | `steps`, `scan_structure`, `return_to`, `attempts`, `remaining` | `complete` when every ordered step (and optional return) finishes. |
 
 `fit` on a transfer is `given`, `free`, `front`, or `centred`. `grip` on a tool is `across` or `square`. `settle` on a release is `reach`, `edge`, or `spread`. `order_by` on a selector is `nearest`, `farthest`, `largest`, `smallest`, `leftmost`, `rightmost`, `highest`, `lowest`, `highest_confidence`, or `least_uncertain`.
 
@@ -135,7 +143,7 @@ Read `status` before the next stage. On `partial`, call the same skill again and
 - **G6.** A task or stage word, or one of the phrases `call it with {}`, `call with {}`, `stage recipe`, and `does everything`, in the name, description, or parameter text.
 - **G7.** A branch that cannot run, or a condition that is constantly false.
 
-A directory whose name ends in `_next` is held to zero unwaived findings on every skill. A waiver is a comment on the flagged line, or on the line above it:
+Every skill in this library is held to zero unwaived findings. A waiver is a comment on the flagged line, or on the line above it:
 
 ```python
 # generality: allow G4 - minimum width used when spacing neighbours, not a declared site coordinate
